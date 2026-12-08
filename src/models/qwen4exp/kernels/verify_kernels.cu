@@ -446,6 +446,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         }
     }
     // the next layer's weights into L2 while the combine waits for the pool (only when the layer has entries off CUDA0)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    return;
+#endif
     if (stop == nullptr || pf.n[0] == 0 || (int) blockIdx.x >= kLazyPfBlocks) return;
     if (threadIdx.y == 0) {
         bool off = false;
@@ -478,7 +481,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
+#endif
                 last = src + (take & ~15ull) - 16;
             }
             o += take;

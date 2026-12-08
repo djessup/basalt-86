@@ -53,9 +53,22 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
+__device__ __forceinline__ void e4m3x4_to_f16x2_pair(unsigned w, unsigned& lo, unsigned& hi) {
+    const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
+    const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w >> 16), __NV_E4M3);
+    lo = (unsigned) h0.x | ((unsigned) h0.y << 16);
+    hi = (unsigned) h1.x | ((unsigned) h1.y << 16);
+}
+__device__ __forceinline__ float ue8m0_scale_f32(unsigned byte) {
+    return byte == 0u ? 0.0f : __uint_as_float(byte << 23);
+}
+#endif
+
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -63,6 +76,36 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#else
+    const int lane = threadIdx.x & 31, group = lane >> 2, tig = lane & 3;
+    const unsigned sfa0_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 0);
+    const unsigned sfa1_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 1);
+    const unsigned sfb0_w = __shfl_sync(0xffffffffu, sfb, (tig << 3));
+    const unsigned sfb1_w = __shfl_sync(0xffffffffu, sfb, (tig << 3) | 4);
+    const float sa0 = ue8m0_scale_f32((sfa0_w >> (8 * KS)) & 0xFFu);
+    const float sa1 = ue8m0_scale_f32((sfa1_w >> (8 * KS)) & 0xFFu);
+    const float sb0 = ue8m0_scale_f32((sfb0_w >> (8 * KS)) & 0xFFu);
+    const float sb1 = ue8m0_scale_f32((sfb1_w >> (8 * KS)) & 0xFFu);
+    unsigned a0l, a0h, a1l, a1h, b0l, b0h;
+    e4m3x4_to_f16x2_pair(a[0], a0l, a0h);
+    e4m3x4_to_f16x2_pair(a[1], a1l, a1h);
+    e4m3x4_to_f16x2_pair(b0, b0l, b0h);
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(t0), "+f"(t1), "+f"(t2), "+f"(t3)
+                 : "r"(a0l), "r"(a1l), "r"(a0h), "r"(a1h), "r"(b0l), "r"(b0h));
+    unsigned a2l, a2h, a3l, a3h, b1l, b1h;
+    e4m3x4_to_f16x2_pair(a[2], a2l, a2h);
+    e4m3x4_to_f16x2_pair(a[3], a3l, a3h);
+    e4m3x4_to_f16x2_pair(b1, b1l, b1h);
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(t0), "+f"(t1), "+f"(t2), "+f"(t3)
+                 : "r"(a2l), "r"(a3l), "r"(a2h), "r"(a3h), "r"(b1l), "r"(b1h));
+    c[0] += t0 * (sa0 * sb0);
+    c[1] += t1 * (sa0 * sb1);
+    c[2] += t2 * (sa1 * sb0);
+    c[3] += t3 * (sa1 * sb1);
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -297,6 +340,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 for (int mt = 0; mt < 4; ++mt)
                     ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
                           smem_addr(as + swa(warp_m * 64 + mt * 16 + a_row, KS * 32 + a_col)));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const uint8_t* q = bp[r] + KS * 32;
@@ -305,6 +349,61 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 #pragma unroll
                     for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
                 }
+#else
+                // Hoist E4M3->FP16 decoding and UE8M0 scale shuffles out of the 4x4 (r x mt) loop
+                float sa0[4], sa1[4];
+                unsigned a0l[4], a0h[4], a1l[4], a1h[4];
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    const unsigned sfa0_w = __shfl_sync(0xffffffffu, sfa[mt], (group << 2) | 0);
+                    const unsigned sfa1_w = __shfl_sync(0xffffffffu, sfa[mt], (group << 2) | 1);
+                    sa0[mt] = ue8m0_scale_f32((sfa0_w >> (8 * KS)) & 0xFFu);
+                    sa1[mt] = ue8m0_scale_f32((sfa1_w >> (8 * KS)) & 0xFFu);
+                    e4m3x4_to_f16x2_pair(af[mt][0], a0l[mt], a0h[mt]);
+                    e4m3x4_to_f16x2_pair(af[mt][1], a1l[mt], a1h[mt]);
+                }
+                float t[4][4][4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const uint8_t* q = bp[r] + KS * 32;
+                    const unsigned b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
+                    unsigned b0l, b0h;
+                    e4m3x4_to_f16x2_pair(b0, b0l, b0h);
+#pragma unroll
+                    for (int mt = 0; mt < 4; ++mt) {
+                        t[mt][r][0] = 0.0f; t[mt][r][1] = 0.0f; t[mt][r][2] = 0.0f; t[mt][r][3] = 0.0f;
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                     : "+f"(t[mt][r][0]), "+f"(t[mt][r][1]), "+f"(t[mt][r][2]), "+f"(t[mt][r][3])
+                                     : "r"(a0l[mt]), "r"(a1l[mt]), "r"(a0h[mt]), "r"(a1h[mt]), "r"(b0l), "r"(b0h));
+                    }
+                }
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    e4m3x4_to_f16x2_pair(af[mt][2], a0l[mt], a0h[mt]);
+                    e4m3x4_to_f16x2_pair(af[mt][3], a1l[mt], a1h[mt]);
+                }
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const uint8_t* q = bp[r] + KS * 32;
+                    const unsigned b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                    unsigned b1l, b1h;
+                    e4m3x4_to_f16x2_pair(b1, b1l, b1h);
+                    const unsigned sfb0_w = __shfl_sync(0xffffffffu, sfb[r], (tig << 3));
+                    const unsigned sfb1_w = __shfl_sync(0xffffffffu, sfb[r], (tig << 3) | 4);
+                    const float sb0 = ue8m0_scale_f32((sfb0_w >> (8 * KS)) & 0xFFu);
+                    const float sb1 = ue8m0_scale_f32((sfb1_w >> (8 * KS)) & 0xFFu);
+#pragma unroll
+                    for (int mt = 0; mt < 4; ++mt) {
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                     : "+f"(t[mt][r][0]), "+f"(t[mt][r][1]), "+f"(t[mt][r][2]), "+f"(t[mt][r][3])
+                                     : "r"(a0l[mt]), "r"(a1l[mt]), "r"(a0h[mt]), "r"(a1h[mt]), "r"(b1l), "r"(b1h));
+                        acc[mt][r][0] += t[mt][r][0] * (sa0[mt] * sb0);
+                        acc[mt][r][1] += t[mt][r][1] * (sa0[mt] * sb1);
+                        acc[mt][r][2] += t[mt][r][2] * (sa1[mt] * sb0);
+                        acc[mt][r][3] += t[mt][r][3] * (sa1[mt] * sb1);
+                    }
+                }
+#endif
             };
             step.template operator()<0>();
             step.template operator()<1>();

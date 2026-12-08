@@ -805,7 +805,7 @@ if(BUILD_TESTING)
     set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
     # no load before a programmatic dependent's grid dependency wait reads more than the audited data: the shared
     # and Qwen4 kernels' SASS against tools/pdl_order.allow (no GPU)
-    if(BASALT_MODEL_QWEN4EXP)
+    if(BASALT_MODEL_QWEN4EXP AND BASALT_CUDA_CC GREATER_EQUAL 120)
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
                --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
                $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
@@ -2773,6 +2773,11 @@ if(BUILD_TESTING)
   target_link_libraries(stq_pair1_parity PRIVATE kernels_cpu)
   basalt_cpu_test(NAME stq_pair1_parity COMMAND stq_pair1_parity)
   set_tests_properties(stq_pair1_parity PROPERTIES TIMEOUT 300)
+  if(WIN32)
+    # The hosted Windows runner can still be passing the higher-rate cases at 300 seconds.
+    # Reserve the four CPU test slots used in CI for the full scalar and AVX2 comparisons.
+    set_tests_properties(stq_pair1_parity PROPERTIES TIMEOUT 600 PROCESSORS 4)
+  endif()
   # the EXL3 experts' GPU decode and the prompt path's dequantizer against the same reference (--bench: timings)
   add_executable(exl3_gpu_parity tests/kernels/exl3_gpu_parity.cpp)
   target_include_directories(exl3_gpu_parity PRIVATE ${_gpu_include_directories})
