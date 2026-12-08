@@ -2780,6 +2780,11 @@ if(BUILD_TESTING)
   target_link_libraries(stq_pair1_parity PRIVATE kernels_cpu)
   basalt_cpu_test(NAME stq_pair1_parity COMMAND stq_pair1_parity)
   set_tests_properties(stq_pair1_parity PROPERTIES TIMEOUT 300)
+  if(WIN32)
+    # The hosted Windows runner can still be passing the higher-rate cases at 300 seconds.
+    # Reserve the four CPU test slots used in CI for the full scalar and AVX2 comparisons.
+    set_tests_properties(stq_pair1_parity PROPERTIES TIMEOUT 600 PROCESSORS 4)
+  endif()
   # the EXL3 experts' GPU decode and the prompt path's dequantizer against the same reference (--bench: timings)
   add_executable(exl3_gpu_parity tests/kernels/exl3_gpu_parity.cpp)
   target_include_directories(exl3_gpu_parity PRIVATE ${_gpu_include_directories})
