@@ -150,7 +150,7 @@ struct Lane {
     int device = 0;
     Bufs b;
     void* mem = nullptr;
-    mmq::Context mmq;
+    std::unique_ptr<mmq::Context> mmq;
     cudaStream_t stream = nullptr;
     cudaEvent_t hand = nullptr;   // behind the card's half of a crossing
     // a spill's card: the staging's copies run on `copy` while the visit before computes; `freed` follows the last spilled
@@ -170,6 +170,7 @@ public:
         for (int i = 1; i >= 0; --i) {   // both lanes: a half-open lane (a failed open) is freed too
             Lane& k = lane_[i];
             cudaSetDevice(k.device);
+            k.mmq.reset();
             if (k.hand) cudaEventDestroy(k.hand);
             if (k.freed) cudaEventDestroy(k.freed);
             if (k.staged) cudaEventDestroy(k.staged);
@@ -499,6 +500,7 @@ public:
             err = "out of device memory for the prompt path (" + std::to_string(c.at >> 20) + " MiB)";
             return false;
         }
+        lane().mmq = std::make_unique<mmq::Context>();
         carve_lane();
         // the arena before `ident` (the one buffer set once) is scratch outside a prompt: decode may keep expert copies there
         // (InklingModel::set_prompt_arena); not under gpu-mode peer, which reads the zeros above
@@ -768,7 +770,7 @@ private:
             ps.pos3 = reinterpret_cast<int32_t*>(b().rlog);
             ps.bounds = b().dbounds;
             ps.ident = b().ident;
-            ds_->commit_prompt(b().pos, rows, lane().mmq, ps, strm());
+            ds_->commit_prompt(b().pos, rows, *lane().mmq, ps, strm());
         }
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
@@ -1063,7 +1065,7 @@ private:
         p.dst = b().gu;
         p.ld_dst = 2 * F;
         if (!staged_ready(w)) return false;
-        lane().mmq.run(p, strm());
+        lane().mmq->run(p, strm());
         // an NVFP4 expert's {s_gate, s_up, s_down, 0} tail is read in its blob
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
         mmq::SwigluForm form;
@@ -1083,7 +1085,7 @@ private:
         d.ids = b().dst;
         d.dst = b().gu;
         d.ld_dst = E;
-        lane().mmq.run(d, strm());
+        lane().mmq->run(d, strm());
         if (w.slot_map && !staging_read()) return false;
         moe_combine(b().gu, b().rw, rows, k, b().moe, strm(), b().ids);
         return true;
@@ -1135,7 +1137,13 @@ private:
     // as two FP4 terms (its rounding and the rounding of the rest, E4M3 scales per 16 under one token scale, about 8 bits;
     // one FP4 term costs KLD 0.0025 -> 0.0041), both through each weight fragment on one fp32 chain. Gate/up from the token
     // planes into H as the softcapped SwiGLU, H rounded per expert tile, then down into the pairs' rows.
-    bool fp4_shape() const { return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
+    bool fp4_shape() const {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+        return false;   // < sm_100 lacks native FP4 tensor cores; native INT8-TC MMQ is ~7x faster
+#else
+        return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024;
+#endif
+    }
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
     bool experts_mxfp8(const LayerWeights& w, int n, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;

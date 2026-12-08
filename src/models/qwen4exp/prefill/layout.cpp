@@ -201,6 +201,9 @@ struct MoeBufs { size_t gu, h, xq, hq; };
 // An NVFP4 pack's prompt experts run on the FP4 tensor cores: the activation planes, token scales and tile tables sit
 // in Xq (the layer's token planes) and Hq (H planes).
 bool fp4_pack() {
+#if BASALT_CUDA_CC < 100
+    return false;
+#endif
     static const bool any = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         if (!lay.native) return false;
@@ -219,6 +222,9 @@ size_t fp4_h_bytes(size_t rows) {
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
+#if BASALT_CUDA_CC < 100
+    return false;
+#else
     static const bool all = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
@@ -230,6 +236,7 @@ bool fp4_every_layer() {
         return true;
     }();
     return all;
+#endif
 }
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
