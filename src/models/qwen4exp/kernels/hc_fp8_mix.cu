@@ -292,6 +292,7 @@ struct Segment : G {
 template <class S, Mode M, bool Inject>
 __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf* weight, std::uint8_t* codes,
                                                              float* controls, Bf* normalized) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr int H = S::kWidth, Parts = S::kSegmentPartitions, LocalParts = Parts / 4;
     static_assert(Parts >= 4 && Parts <= 32);
     constexpr int WarpsPerPart = 8 / LocalParts;
@@ -358,6 +359,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     for (int p = 0; p < 4; ++p)
         bits[p] = __nv_cvt_float2_to_fp8x2(make_float2(x[p].x * inv, x[p].y * inv), __NV_SATFINITE, __NV_E4M3);
     store_vec(codes + start, load_vec<uint2>(bits));
+#endif
 }
 
 // a stage for every K step of a partition: the CTA's weight tiles are all requested before the wait
@@ -372,6 +374,7 @@ struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Col
 template <class Sg, int Columns>
 __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void down_small(
     const __grid_constant__ Fp8TmaDescriptors maps, float* partials) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     if (threadIdx.x == 0) trigger_dependents();
     using S = SmallDownSchedule<Sg, Columns>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
@@ -446,6 +449,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
             *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
         }
     }
+#endif
 }
 
 template <class Sg>
@@ -458,6 +462,7 @@ template <class Sg, bool Injection, int PartialColumns>
 __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* partial, const Bf* weights,
                                                                   const float* control, std::uint8_t* codes,
                                                                   float* scales, float* injection, int columns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     if (threadIdx.x == 0) trigger_dependents();
     wait_for_dependencies();
     const int tid = threadIdx.x, token = blockIdx.y, group = blockIdx.x;
@@ -483,6 +488,7 @@ __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* p
             injection[token * Sg::kStreams + tid] = dot;
         }
     }
+#endif
 }
 
 // ---- the up products --------------------------------------------------------------------------------------------
@@ -505,6 +511,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
                                                             const std::uint8_t* weights, const Bf* weight_scales,
                                                             UpOutput output, const float* latent, const float* staged,
                                                             float* updated) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     using S = GroupedUpSchedule<Sg, Tokens>;
     constexpr int Rows = S::kBlockRows, Group = Sg::kUpGroup, Groups = Sg::kRank / Group;
     constexpr int Threads = S::kThreads;
@@ -638,6 +645,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
                                                   __bfloat1622float2(*reinterpret_cast<const Pair*>(row_scales + row))};
     };
     A8UpEpilogue<>::template finish<S, true>(output, shared, sum, row_begin, 0, load);
+#endif
 }
 
 // ---- m <= 2: the stream route ---------------------------------------------------------------------------------------
@@ -665,6 +673,7 @@ template <int Columns, Mode M, bool Inject>
 __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const std::uint8_t* down_codes,
                                                                 const Bf* down_scales, const Bf* inject_w, float* staged,
                                                                 Bf* normalized, float* values, float* inject_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr int H = G::kWidth, R = G::kRank, K = G::kTotal, Parts = kDownParts, Rows = kDownRowsPerCta;
     extern __shared__ __align__(16) unsigned char storage[];
     std::uint8_t* weights = storage;                     // [part][k32 step][row][32], then the partials
@@ -791,6 +800,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
         for (int part = 0; part < Parts; ++part) sum = fmaf(partial[(part * Columns + t) * Rows + r], scales[t][part], sum);
         values[t * R + row0 + r] = silu(sum * __bfloat162float(down_scales[row0 + r]) * .25F);
     }
+#endif
 }
 
 // ---- scratch, registry, dispatch ----------------------------------------------------------------------------------
@@ -991,6 +1001,10 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
 
 // The read's copies and inputs (false: w_down or w_up has no copy); an invalid read aborts.
 bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
+#if BASALT_CUDA_CC == 86
+    (void) a; (void) r; (void) mode;
+    return false;  // Blackwell FP8 mix chain has no SM86 implementation yet
+#endif
     {
         std::lock_guard<std::mutex> lock(g_mu);
         const auto d = g_copies.find(a.w_down), u = g_copies.find(a.w_up);

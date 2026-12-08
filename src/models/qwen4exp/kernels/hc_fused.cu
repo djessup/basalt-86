@@ -216,6 +216,7 @@ static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on
 
 // ---------------------------------------------------------------- primitives
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -1350,6 +1351,23 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
         }
     }
 }
+#else
+constexpr int G8 = 32;
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float cb_mul(float a, float b) { float d; asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ float cb_fma(float a, float b, float c) { float d; asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c)); return d; }
+__device__ __forceinline__ float cb_add(float a, float b) { float d; asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ float bo_at(const HcFusedArgs& a, int k, int e) {
+    if (a.c_parts == nullptr) return a.bo_prev[(size_t) k * N + e];
+    const float* p = a.c_parts + (size_t) k * a.c_k * N + e;
+    const float* w = a.c_w + k * a.c_k;
+    float s = cb_mul(p[0], w[0]);
+    for (int j = 1; j < a.c_k; ++j) s = cb_fma(p[(size_t) j * N], w[j], s);
+    if (a.c_shared != nullptr) s = cb_add(s, a.c_shared[(size_t) k * N + e]);
+    return s;
+}
+__global__ void hc_fused_kernel(const __grid_constant__ HcLaunch) {}
+#endif  // BASALT_CUDA_CC >= 90
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
@@ -1397,6 +1415,7 @@ struct WideArgs {
 };
 template <int T>
 __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_constant__ HcLaunch L, WideArgs W, int t0) {
+#if BASALT_CUDA_CC >= 90
     extern __shared__ __align__(128) char smem[];
     __shared__ __align__(8) uint64_t dbars[WARPS];
     __shared__ float s_ssp[MAXT * WARPS];
@@ -1421,6 +1440,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
     xq.qstride = D / 32;
     cn_x<T, 2>(a, hs, tid, smem, s_ssp, W.cns + (size_t) t0 * CN_HS, true, xq);
     if (inj) cn_dot<T>(cn_rows(a, di), tid, smem, dbars, 0, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
+#endif
 }
 // rows [16 MT bx, +16 MT) of w_down over half-stream z for tokens [32 by, +32): the four warps are the four chains (warp w
 // takes blocks kb = w, w + 4, ..: chain kb % 4, each in order), every block's exact integer dots by one mma.m16n8k32 a
@@ -1428,6 +1448,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
 // the row's scale: the bits of one warp running all four chains. MT row tiles of 16 share a warp's token fragments.
 template <int MT>
 __global__ void __launch_bounds__(128) hc_wide_down_kernel(const int8_t* __restrict__ w8, WideArgs W, int T) {
+#if BASALT_CUDA_CC >= 90
     __shared__ float ex[4][MT][4][4][32];   // [chain][row tile][n tile][jj][lane]
     pdl_wait();
     pdl_launch_dependents();
@@ -1491,9 +1512,11 @@ __global__ void __launch_bounds__(128) hc_wide_down_kernel(const int8_t* __restr
             if (k < T) W.cnp[((size_t) k * CN_HS + hs) * CN_ROWS + row] = v;
         }
     }
+#endif
 }
 // token blockIdx.x: cn_lo's rs, lo and inject from the window's sums, and lo's q8_1 blocks (one row a thread: LR = THREADS)
 __global__ void __launch_bounds__(THREADS) hc_wide_lo_kernel(const __grid_constant__ HcLaunch L, WideArgs W) {
+#if BASALT_CUDA_CC >= 90
     __shared__ float rs_s[HC];
     pdl_wait();
     pdl_launch_dependents();
@@ -1523,9 +1546,11 @@ __global__ void __launch_bounds__(THREADS) hc_wide_lo_kernel(const __grid_consta
             a.inject_out[k * HC + tid] = u;
         }
     }
+#endif
 }
 // token blockIdx.x, columns [256 blockIdx.y, +256): the up epilogue's arithmetic on the logits in xn
 __global__ void __launch_bounds__(THREADS) hc_wide_mix_kernel(const __grid_constant__ HcLaunch L) {
+#if BASALT_CUDA_CC >= 90
     pdl_wait();
     pdl_launch_dependents();
     const HcFusedArgs& a = L.a;
@@ -1543,6 +1568,7 @@ __global__ void __launch_bounds__(THREADS) hc_wide_mix_kernel(const __grid_const
     }
     a.mixed[(size_t) k * N + d] = s / (float) HC;
     if (a.xq != nullptr) hc_q8_1_store_native(s / (float) HC, static_cast<HcQ81*>(a.xq), k * (N / 32) + d / 32, threadIdx.x & 31);
+#endif
 }
 // The up product and the mix in one kernel (the logits never reach memory): the same arithmetic as native_mmvq's int8-row
 // chain (four chains of one block's integer dots times d_x, (c0 + c1) + (c2 + c3), times the row's scale) followed by
@@ -1552,6 +1578,7 @@ __global__ void __launch_bounds__(THREADS) hc_wide_mix_kernel(const __grid_const
 // q8_1 block is then formed a token a warp.
 constexpr int UPMIX_NT = 1;   // token tiles of 8 a block
 __global__ void __launch_bounds__(256) hc_wide_upmix_kernel(const __grid_constant__ HcLaunch L, WideArgs W, const int8_t* __restrict__ w8) {
+#if BASALT_CUDA_CC >= 90
     __shared__ float mx[8 * UPMIX_NT][32];
     const HcFusedArgs& a = L.a;
     const int T = a.T;
@@ -1637,6 +1664,7 @@ __global__ void __launch_bounds__(256) hc_wide_upmix_kernel(const __grid_constan
         if (a.xq != nullptr && kt < T)
             hc_q8_1_store_native(mx[8 * nt + warp][lane], static_cast<HcQ81*>(a.xq), kt * (N / 32) + d0 / 32, lane);
     }
+#endif
 }
 using WideXFn = void (*)(HcLaunch, WideArgs, int);
 constexpr WideXFn kWideX[MAXT] = {hc_wide_x_kernel<1>, hc_wide_x_kernel<2>, hc_wide_x_kernel<3>, hc_wide_x_kernel<4>,
@@ -1678,7 +1706,7 @@ const DevInfo& dev_info() {
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
             d.sms = sms;
-            d.ok = basalt::core::cuda_cc_is_ours(major, minor) && optin >= SMEM + 1024 &&
+            d.ok = major >= 9 && basalt::core::cuda_cc_is_ours(major, minor) && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.wide, (size_t) kWideSlots * kWideSlotBytes) == cudaSuccess &&
@@ -1959,6 +1987,11 @@ struct CnMaps {
 };
 // The tensor maps of a read's 8-bit matrices; false when one failed.
 bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
+#if BASALT_CUDA_CC < 90
+    (void) h; (void) tm;
+    return false;
+#else
+
     static std::mutex mu;
     static std::unordered_map<const void*, CnMaps> cache;
     std::lock_guard<std::mutex> lk(mu);
@@ -1983,6 +2016,7 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     }
     std::copy(it->second.tm, it->second.tm + 6, tm);
     return it->second.ok;
+#endif
 }
 #ifdef HC_FUSED_VARIANT
 }  // namespace

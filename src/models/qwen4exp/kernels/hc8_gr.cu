@@ -1,3 +1,6 @@
+#if BASALT_CUDA_CC == 86
+#include "hc8_gr_sm86.cuh"
+#else
 // src/models/qwen4exp/kernels/hc8_gr.cu - the hyper-connection read on the matrices' 8-bit copies (int8, one f16 scale per 32
 // values of a row; hc_fused.hpp) for every caller that does not run hc_fused_read: fused_gr_read, fused_gr_read_multi
 // and gr_read hand such matrices here.  Two kernels, with R' = R + bo_prev * 2 sigmoid(inj_prev / hc) when a write
@@ -381,3 +384,5 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
 }
 
 }  // namespace basalt::kernels
+
+#endif
