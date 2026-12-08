@@ -37,9 +37,9 @@ def chat(base, model, prompt, limit, timeout, structured=False):
     }
     if structured:
         body["response_format"] = {"type": "json_object"}
-    start = time.monotonic()
+    start = time.perf_counter_ns()
     response = request_json(base, "/v1/chat/completions", body, timeout)
-    elapsed = time.monotonic() - start
+    elapsed = (time.perf_counter_ns() - start) / 1e9
     choice = response["choices"][0]
     content = choice["message"].get("content")
     if not isinstance(content, str):
