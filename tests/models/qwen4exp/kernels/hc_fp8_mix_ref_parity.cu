@@ -522,10 +522,18 @@ int main_(int argc, char** argv) {
     }
     int n = 0;
     cudaDeviceProp prop{};
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major != 12) {
-        std::printf("hc_fp8_mix_ref_parity: no sm_120 device\n");
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+        prop.major * 10 + prop.minor != BASALT_CUDA_CC) {
+        std::printf("hc_fp8_mix_ref_parity: no GPU matching build compute capability %d\n", BASALT_CUDA_CC);
         return 77;
     }
+#if BASALT_CUDA_CC == 86
+    if (do_bench) {
+        std::printf("SM86 reference has no separately launchable stream stages; --bench is unsupported\n");
+        return 2;
+    }
+    std::printf("SM86 reference: CPU, width, in-place and graph checks; distinct Blackwell routes are not exercised\n");
+#endif
     e4m3_init();
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -622,6 +630,7 @@ int main_(int argc, char** argv) {
             std::printf("mode %-5s inject %d: the dispatch's q8_1 rows at T 1..%d, bytes that differ from its mixed rows "
                         "quantized apart: %zu, bytes written past the window: %zu\n", mode_name(mode), inject, TM, xq_differ,
                         xq_past);
+#if BASALT_CUDA_CC != 86
             // the stream and encoded routes forced at T 1..2, out of place and in place: every output bitwise
             std::array<size_t, 4> total{};
             for (int T = 1; T <= kStreamKernelColumns; ++T)
@@ -649,6 +658,7 @@ int main_(int argc, char** argv) {
             std::printf("mode %-5s inject %d: encoded route, down_small dependent vs plain at T 1..%d (out of place and in "
                         "place), values that differ in bits: R_out %zu, mixed %zu, inject %s, q8_1 bytes %zu\n",
                         mode_name(mode), inject, TM, launches[0], launches[1], linj.c_str(), launches[3]);
+#endif
         }
     for (int T : {1, 4, 5, 8}) {
         const Out a = run(d, T, Mode::Parts, true, 0), b = run(d, T, Mode::Parts, true, 0, true);
@@ -660,19 +670,25 @@ int main_(int argc, char** argv) {
     static const char* const kRouteNames[] = {"", "stream        ", "encoded       ", "encoded, plain"};
     for (int T = 2; T <= TM; ++T) {
         Out eager[4];
+#if BASALT_CUDA_CC == 86
+        for (int route = 2; route <= 2; ++route) {
+#else
         for (int route = T <= kStreamKernelColumns ? 1 : 2; route <= 3; ++route) {
+#endif
             eager[route] = run_chain(d, T, route, 6, false, route % 2 ? 0xff : 0x7f);
             const auto n = differ(eager[route], run_chain(d, T, route, 6, true, route % 2 ? 0x7f : 0xff), true);
             std::printf("chain T %d %s route: one at a time vs PDL graph, values that differ: R %zu mixed %zu inject %zu "
                         "q8_1 %zu\n", T, kRouteNames[route], n[0], n[1], n[2], n[3]);
             if (n[0] + n[1] + n[2] + n[3] != 0) fail("chain eager vs graph", Mode::Parts, true, T, route);
         }
+#if BASALT_CUDA_CC != 86
         for (int route = T <= kStreamKernelColumns ? 1 : 3; route <= 3; route += 2) {
             const auto n = differ(eager[route], eager[2], true);
             std::printf("chain T %d %s vs encoded route, values that differ: R %zu mixed %zu inject %zu q8_1 %zu\n", T,
                         kRouteNames[route], n[0], n[1], n[2], n[3]);
             if (n[0] + n[1] + n[2] + n[3] != 0) fail("chain routes", Mode::Parts, true, T, route);
         }
+#endif
     }
     std::printf("against the CPU reference, worst: mixed max %.3g (limit %.0e) rms %.3g (limit %.0e), R_out %.3g (limit %.0e), "
                 "inject %.3g (limit %.0e)\n",
