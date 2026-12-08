@@ -14,6 +14,8 @@
 //
 // More workers than cores makes the OS deschedule workers in the middle of a batch, the case the claim protocol must
 // survive without any wait for the workers to park.
+#include "basalt/core/diag.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -35,7 +37,39 @@ namespace cpu = basalt::kernels::cpu;
 
 constexpr int kWidth = 2560, kFF = 640;
 
+static bool check_pinned_workers() {
+    namespace platform = basalt::platform;
+    const auto topo = platform::detect_cpu_topology(true, platform::CpuAffinity::All);
+    if (topo.worker_cores.size() < 2 || platform::current_cpu() < 0) return true;
+
+    std::atomic<int> observed[2] = {-1, -1};
+    basalt::core::diagnostics().exp["pin_pool"] = 1.0;
+    cpu::ExpertPool pool(2);
+    basalt::core::diagnostics().exp.erase("pin_pool");
+    pool.idle_start([](void* ctx, int job, int, const std::atomic<bool>& stop) {
+        auto* cpus = static_cast<std::atomic<int>*>(ctx);
+        cpus[job].store(platform::current_cpu());
+        // Keep the worker on this job so its peer must claim the other one.
+        while (!stop.load()) std::this_thread::yield();
+    }, observed);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((observed[0].load() < 0 || observed[1].load() < 0) &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    pool.idle_stop();
+    // Idle job IDs are assigned independently of which worker claims first.
+    int actual[] = {observed[0].load(), observed[1].load()};
+    int expected[] = {topo.worker_cores[0], topo.worker_cores[1]};
+    std::sort(actual, actual + 2);
+    std::sort(expected, expected + 2);
+    if (std::equal(actual, actual + 2, expected)) return true;
+    std::printf("pool_stress: pinned workers ran on CPUs %d,%d, expected %d,%d\n",
+                actual[0], actual[1], expected[0], expected[1]);
+    return false;
+}
+
 int main(int argc, char** argv) {
+    if (!check_pinned_workers()) return 1;
     const double seconds = argc > 1 ? std::atof(argv[1]) : 20.0;
     const int workers = argc > 2 ? std::atoi(argv[2]) : (int) cpu::physical_cores(true).size();
     if (!cpu::cpu_avx2_ok()) {
