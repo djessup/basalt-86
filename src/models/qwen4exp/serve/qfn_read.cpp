@@ -461,10 +461,11 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             for (const auto& t : again) p.lent.emplace_back(t);
         }
         const basalt::core::OnDevice on(p.dev);
+        std::vector<serve_loans::LentEntry> displaced;
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {
             rt_.ba_join();   // no adaptive copy lands in a slot it moves
             if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
-            if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
+            if (!rt_.move_routed_below(first, "prompt loan", displaced, e, &again)) return false;
             any = true;
         }
         if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
@@ -476,12 +477,17 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 e = "the prompt buffers do not fit the cache's mapped extent: slot " + std::to_string(first) +
                     " starts at " + std::to_string(off) + " bytes, the span is " + std::to_string(span) +
                     " bytes and " + std::to_string(p.cache->mapped_bytes()) + " are mapped";
+                if (!displaced.empty()) rt_.res_upload();
                 return false;
             }
-            if (!p.sp->relayout(want, p.cache->device_slot(first), span, e)) return false;
+            if (!p.sp->relayout(want, p.cache->device_slot(first), span, e)) {
+                if (!displaced.empty()) rt_.res_upload();
+                return false;
+            }
             free_own(p);   // the layout has left its own memory
             p.first_now = first;
         }
+        p.lent.insert(p.lent.end(), displaced.begin(), displaced.end());
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
             for (int64_t ex = 0; ex < rt_.g.n_expert; ++ex) {
                 const size_t i = (size_t) (l * rt_.g.n_expert + ex);

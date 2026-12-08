@@ -99,7 +99,7 @@ void QfnEngine::kv_ceiling_note() {
 // copy (a slot keeps its layer's size; the experts from `first` on come back from RAM).  One blob copy per
 // trade; the table is uploaded by the caller.  `why` names the taker for the log.  `lent_out`: entries whose
 // slots a loan still out holds (the prompt path's buffers, no expert), so their experts are copied from RAM.
-bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e,
+bool QfnEngine::move_routed_below(int64_t first, const char* why, std::vector<serve_loans::LentEntry>& displaced, std::string& e,
                                 const std::vector<serve_loans::LentEntry>* lent_out) {
 
     if (drive.d.usage.empty() || srcp != &src || !src.complement_ready() || multi_gpu || first <= 0 ||
@@ -107,7 +107,7 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
         return true;
     const auto t0 = Clock::now();
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    int64_t moved = 0, routed = 0, from_ram = 0;
+    int64_t routed = 0, from_ram = 0;
     std::vector<uint8_t> out_of;
     if (lent_out != nullptr && !lent_out->empty()) {
         out_of.assign(host_res.size(), 0);
@@ -115,7 +115,9 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
     }
     std::vector<uint8_t> in_ram((size_t) g.n_expert);
     std::vector<serve_loans::RoutedTrade> trades;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
+    std::vector<serve_loans::IssuedRoutedTrade> issued;
+    bool ok = true;
+    for (int64_t l = 0; ok && l < g.n_layers; ++l) {
         const float* u = drive.d.usage.data() + (size_t) (l * g.n_expert);
         int32_t* r = host_res.data() + (size_t) (l * g.n_expert);
         for (int64_t ex = 0; ex < g.n_expert; ++ex) in_ram[(size_t) ex] = src.has_resident(l, ex) ? 1 : 0;
@@ -129,35 +131,68 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
             if (t.from_ram) {
                 if ((from = srcp->blob(l, t.hot)) == nullptr) {
                     e = "moving an expert out of the cache's tail: its RAM copy is gone";
-                    return false;
+                    ok = false;
+                    break;
                 }
                 kind = cudaMemcpyHostToDevice;
                 ++from_ram;
             }
-            if (cudaMemcpyAsync(xcache.device_slot(t.to), from, (size_t) lay.blob_bytes(l), kind, adapt_stream) !=
-                cudaSuccess) {
-                e = std::string("moving an expert out of the cache's tail: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+            issued.push_back({(int32_t) (l * g.n_expert), t});
+            if (const cudaError_t copy = cudaMemcpyAsync(xcache.device_slot(t.to), from, (size_t) lay.blob_bytes(l),
+                                                        kind, adapt_stream); copy != cudaSuccess) {
+                e = std::string("moving an expert out of the cache's tail: ") + cudaGetErrorString(copy);
+                ok = false;
+                break;
             }
-            r[t.hot] = t.to;
-            r[t.cold] = t.from;
-            ++moved;
         }
     }
-    if (moved > 0 && cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
-        e = std::string("moving experts out of the cache's tail: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+    if (!issued.empty()) {
+        const cudaError_t sync = cudaStreamSynchronize(adapt_stream);
+        if (sync != cudaSuccess && ok) {
+            e = std::string("moving experts out of the cache's tail: ") + cudaGetErrorString(sync);
+            ok = false;
+        }
     }
-    if (!basalt::core::cuda_checkpoint("moving experts out of the cache's tail")) {
+    if (ok && !basalt::core::cuda_checkpoint("moving experts out of the cache's tail")) {
         e = "moving experts out of the cache's tail: the device reported an error";
+        ok = false;
+    }
+    serve_loans::settle_routed_trades(host_res, issued, ok, basalt::core::kNotResident, displaced);
+    if (!ok) {
+        if (!issued.empty()) res_upload();
         return false;
     }
     const std::string ram_note = from_ram > 0 ? std::to_string(from_ram) + " from RAM, " : std::string();
     basalt::log::info("basalt batch", "%s: %lld of the %lld routed experts in the cache's last %lld slots moved "
-                         "below them (%s%.1f ms)", why, (long long) moved, (long long) routed,
+                         "below them (%s%.1f ms)", why, (long long) issued.size(), (long long) routed,
                  (long long) (xcache.slots() - first), ram_note.c_str(),
                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;
+}
+
+bool QfnEngine::shrink_routed_cache(int64_t keep, const char* why, std::vector<int32_t>& off, std::string& e) {
+    std::vector<serve_loans::LentEntry> displaced;
+    if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), why, displaced, e)) return false;
+    const bool shrunk = xcache.shrink(keep, e);
+    const int64_t live = xcache.slots();
+    const size_t evicted_begin = vram_evicted.size();
+    // The driver can fail after releasing only some segments. Reconcile against what it actually released.
+    for (const auto& [expert, slot] : displaced) {
+        if (slot < live) continue;
+        vram_evicted.emplace_back(expert, slot);
+        off.push_back(expert);
+    }
+    for (size_t i = 0; i < host_res.size(); ++i) {
+        if (host_res[i] < live) continue;
+        vram_evicted.emplace_back((int32_t) i, host_res[i]);
+        host_res[i] = basalt::core::kNotResident;
+        off.push_back((int32_t) i);
+    }
+    std::sort(off.begin(), off.end());
+    std::sort(vram_evicted.begin() + (ptrdiff_t) evicted_begin, vram_evicted.end());
+    res_upload();
+    relend();
+    return shrunk;
 }
 
 bool QfnEngine::kv_drain(std::string& e) {
@@ -460,19 +495,9 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         const int64_t cand = xcache.seg_start_below(cache_before);
         if (keep > cand && xcache.slots_after_shrink(cand) >= floor) keep = cand;
         if (keep >= cache_before) return fail_room();
-        if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
-        if (!xcache.shrink(keep, e)) return false;
-        if (xcache.mapped_bytes() >= cache_before) return fail_room();
-        const int64_t live = xcache.slots();
         std::vector<int32_t> off;
-        for (size_t i = 0; i < host_res.size(); ++i)
-            if (host_res[i] >= live) {
-                vram_evicted.emplace_back((int32_t) i, host_res[i]);
-                host_res[i] = basalt::core::kNotResident;
-                off.push_back((int32_t) i);
-            }
-        res_upload();
-        relend();
+        if (!shrink_routed_cache(keep, "elastic KV", off, e)) return false;
+        if (xcache.mapped_bytes() >= cache_before) return fail_room();
         // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
         // are left to the adaptive rounds
         if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
@@ -538,18 +563,8 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, con
         kv_short = true;
         return false;
     }
-    if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), what, e)) return false;
-    if (!xcache.shrink(keep, e)) return false;
-    const int64_t live = xcache.slots();
     std::vector<int32_t> off;
-    for (size_t i = 0; i < host_res.size(); ++i)
-        if (host_res[i] >= live) {
-            vram_evicted.emplace_back((int32_t) i, host_res[i]);
-            host_res[i] = basalt::core::kNotResident;
-            off.push_back((int32_t) i);
-        }
-    res_upload();
-    relend();
+    if (!shrink_routed_cache(keep, what, off, e)) return false;
     basalt::log::info("basalt serve", "%s: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms", what,
                       (double) add / 1048576.0, (long long) before, (long long) xcache.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
