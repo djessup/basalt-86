@@ -999,12 +999,12 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
                                         (const float*) nullptr, (const float*) nullptr, (float*) nullptr));
 }
 
+#if BASALT_CUDA_CC == 86
+#include "hc_fp8_mix_sm86.cuh"
+#endif
+
 // The read's copies and inputs (false: w_down or w_up has no copy); an invalid read aborts.
 bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
-#if BASALT_CUDA_CC == 86
-    (void) a; (void) r; (void) mode;
-    return false;  // Blackwell FP8 mix chain has no SM86 implementation yet
-#endif
     {
         std::lock_guard<std::mutex> lock(g_mu);
         const auto d = g_copies.find(a.w_down), u = g_copies.find(a.w_up);
@@ -1028,7 +1028,9 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
 }  // namespace
 
 void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+#if BASALT_CUDA_CC != 86
     scratch_base(true);
+#endif
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
 }
@@ -1043,11 +1045,15 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     Read r{};
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
+#if BASALT_CUDA_CC == 86
+    launch_sm86_reference(r, mode, stream);
+#else
     const Scratch s = scratch();
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
+#endif
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
@@ -1060,11 +1066,16 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
     Read r{};
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
+#if BASALT_CUDA_CC == 86
+    (void) route;
+    launch_sm86_reference(r, mode, stream);
+#else
     const Scratch s = scratch();
     if (route == Route::Stream)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, route == Route::Encoded);
+#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -1074,12 +1085,17 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
     Read r{};
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
+#if BASALT_CUDA_CC == 86
+    (void) up;
+    return false;  // the reference path has no separately launchable stream stages
+#else
     const Scratch s = scratch_at(0);
     if (up)
         launch_stream_up(r, mode, s, stream, true);
     else
         launch_stream_down(r, mode, s, stream);
     return true;
+#endif
 }
 
 }  // namespace hc_fp8_mix_internal
