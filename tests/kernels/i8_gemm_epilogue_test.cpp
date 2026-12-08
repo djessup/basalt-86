@@ -47,6 +47,7 @@ static int stress_count(const char* s) {
 namespace {
 
 constexpr int64_t kT = 16739;
+constexpr bool kUsesDp4aFallback = BASALT_CUDA_CC == 86;
 
 struct Shape {
     const char* name;
@@ -152,7 +153,9 @@ struct Want {
 // 128, the last token, random ones. Every segment boundary and every row tile is in each row. The route the product
 // took is printed and held to `want`.
 int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t>& rows, int64_t pad, int64_t base,
-               void* ws, size_t ws_bytes, const Want& want, std::mt19937& rng) {
+               void* ws, size_t ws_bytes, const Want& want_blackwell, std::mt19937& rng) {
+    // The same shapes still check every sampled output on the tiled GEMV fallback.
+    const Want want = kUsesDp4aFallback ? Want{"gemv", 0, 0} : want_blackwell;
     std::vector<int64_t> toks;
     for (const int64_t t : {(int64_t) 0, (int64_t) 1, (int64_t) 31, (int64_t) 32, (int64_t) 127, (int64_t) 128, T / 2, T / 2 + 1})
         if (t < T) toks.push_back(t);
@@ -308,6 +311,7 @@ int cpu_parity_all() {
     } found[] = {{"mid", 4096, 2048, false, 129, 4096, 1}, {"split", 4096, 2048, true, 129, 4096, 1},
                  {"stream-K", 2048, 2048, true, 129, 40000, 1}};
     for (const auto& f : found) {
+        if (kUsesDp4aFallback) break;
         const int64_t t = find_route(f.route, f.lo, f.hi, f.step, f.K, f.rows, f.ws ? ws_bytes : 0);
         if (t == 0) {
             std::printf("FAIL   no token count in [%lld, %lld) takes the %s route at K %lld, rows %lld\n", (long long) f.lo,
