@@ -50,6 +50,7 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
 __device__ __forceinline__ unsigned ue4m3_to_f16x2(unsigned byte) {
     const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (byte & 0x7Fu), __NV_E4M3);
     return (unsigned) h.x | ((unsigned) h.x << 16);
@@ -70,6 +71,8 @@ __device__ __forceinline__ void e2m1x8_to_f16x2_scaled(unsigned w, unsigned sc_h
         d[i] = hmul2_bits(lo | (hi << 16), sc_h2);
     }
 }
+#endif
+
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
@@ -184,6 +187,7 @@ __device__ __forceinline__ float e2m1_mag(unsigned c) {
     return ((m & 1u) ? 1.5f : 1.0f) * (float) (1u << ((m >> 1) - 1u));
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
 __device__ __forceinline__ uint8_t f32_to_e2m1_rn(float v) {
     const uint32_t bits = __float_as_uint(v);
     const uint8_t sign = (uint8_t) ((bits >> 28) & 8u);
@@ -199,6 +203,7 @@ __device__ __forceinline__ uint8_t f32_to_e2m1_rn(float v) {
     else c = 7u;
     return sign | c;
 }
+#endif
 // 16 values times inv into E2M1 codes (the sub-block layout below)
 __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* w) {
     w[0] = w[1] = 0;
