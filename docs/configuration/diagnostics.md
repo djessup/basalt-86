@@ -116,6 +116,7 @@ other slots' work and must not be summed across slots.
 
 `--exp NAME=VALUE[,...]` sets experiment switches. They carry no stability promise and go away with their experiment.
 
+- `dm_route_sm86=1` uses separate, smaller plan and ring kernels for Qwen4's split single-GPU route on SM86. Rings that publish quantized rows use the standard kernel.
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.

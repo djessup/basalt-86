@@ -1659,6 +1659,12 @@ target_include_directories(dm_table_put_parity PRIVATE ${_gpu_include_directorie
 target_link_libraries(dm_table_put_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dm_table_put_parity COMMAND dm_table_put_parity)
 set_tests_properties(dm_table_put_parity PROPERTIES SKIP_RETURN_CODE 77)
+if(BASALT_CUDA_CC EQUAL 86)
+  add_executable(dm_route_sm86_parity tests/models/qwen4exp/kernels/dm_route_sm86_parity.cpp)
+  target_link_libraries(dm_route_sm86_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME dm_route_sm86_parity COMMAND dm_route_sm86_parity)
+  set_tests_properties(dm_route_sm86_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
 # the residency-biased router against native_router (lambda 0, bitwise) and a double-precision CPU rule (GPU, synthetic,
 # no model; --bench times it beside the native router)
 add_executable(route_prior_parity tests/models/qwen4exp/kernels/route_prior_parity.cpp)

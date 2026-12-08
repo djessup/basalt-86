@@ -164,6 +164,92 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     }
 }
 
+#if BASALT_CUDA_CC == 86
+// On a single card the tier is either its resident cache or the CPU. Repeated and invalid IDs take the CPU route.
+__device__ void dm_sm86_tiers(const DmRouteArgs& a, int32_t* ids, int32_t* kinds, int n, int tid) {
+    if (tid < n) ids[tid] = a.ids[tid];
+    __syncthreads();
+    if (tid < n) {
+        const int32_t e = ids[tid];
+        bool valid = e >= 0 && e < a.n_expert;
+        for (int j = tid - tid % a.k; valid && j < tid; ++j) valid = ids[j] != e;
+        kinds[tid] = valid && a.res0[e] >= 0 ? 0 : -1;
+    }
+    __syncthreads();
+}
+
+// The activation blocks only quantize. Block zero owns the grouping and the device plan.
+__global__ void __launch_bounds__(kDmThreads) dm_sm86_plan_kernel(DmRouteArgs a) {
+    const int tid = threadIdx.x;
+    if (blockIdx.x != 0) {
+        const long long i = (long long) (blockIdx.x - 1) * kDmThreads + tid;
+        q8_1_store(a.x[i], (block_q8_1*) a.xq, i);
+        return;
+    }
+    __shared__ int32_t ids[kDmCap], kinds[kDmCap], first[kDmCap], counts[kDmCap], starts[kDmCap];
+    __shared__ int32_t group[kDmCap], pos[kDmCap], groups, entries;
+    const int n = a.n_tok * a.k;
+    dm_sm86_tiers(a, ids, kinds, n, tid);
+    DmPlan* p = a.plan;
+    dm_group(ids, kinds, n, 0, tid, first, counts, starts, group, pos, p->start, &groups, &entries);
+    if (tid < n) {
+        p->kind[tid] = kinds[tid];
+        if (kinds[tid] == 0) {
+            p->dst[pos[tid]] = tid;
+            p->tok[pos[tid]] = tid / a.k;
+            if (first[tid]) {
+                const int32_t slot = a.res0[ids[tid]];
+                const size_t offset = a.slot_off ? (size_t) a.slot_off[slot] : (size_t) slot * (size_t) a.blob;
+                p->ptr[group[tid]] = (unsigned long long) (a.cache_base + offset);
+            }
+        }
+    }
+    if (tid == 0) {
+        p->counts[0] = groups;
+        p->counts[1] = entries;
+        p->counts[2] = 0;
+        p->counts[3] = n - entries;
+    }
+}
+
+// A ring without Q8 rows fits in one block. Publish its FP32 input before releasing either doorbell.
+__global__ void __launch_bounds__(kDmThreads) dm_sm86_ring_kernel(DmRouteArgs a) {
+    __shared__ int32_t ids[kDmCap], kinds[kDmCap], cpu_entries;
+    const int tid = threadIdx.x, n = a.n_tok * a.k;
+    dm_sm86_tiers(a, ids, kinds, n, tid);
+    DmRing* r = a.ring_m;
+    if (tid < n) {
+        r->ids[tid] = ids[tid];
+        r->kind[tid] = kinds[tid];
+    }
+    if (tid == 0) {
+        int resident = 0;
+        for (int i = 0; i < n; ++i) resident += kinds[i] == 0;
+        cpu_entries = n - resident;
+        r->n_tok = a.n_tok;
+        r->layer = a.layer;
+        r->n_vram = resident;
+        r->n_peer = 0;
+        r->n_cpu = cpu_entries;
+        *a.ctr = 0u;
+    }
+    __syncthreads();
+    if (cpu_entries > 0) {
+        for (int i = tid; i < a.n_tok * (a.n_embd / 4); i += kDmThreads)
+            reinterpret_cast<float4*>(a.x_m)[i] = reinterpret_cast<const float4*>(a.x)[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        if (a.stats != nullptr) a.stats[0] = dm_clock();
+        __threadfence_system();
+        *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16;
+        *(volatile uint32_t*) a.host_seq_m = a.ring;
+        __threadfence_system();
+    }
+}
+#endif
+
 __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
                                uint32_t ring, unsigned long long* stats, int layer, int trigger) {
     if ((trigger & 1) != 0) pdl_trigger();
