@@ -1,0 +1,84 @@
+name: SM86 candidate build
+
+on:
+  push:
+    branches: [feat/sm86-core]
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'tests/**'
+      - 'tools/**'
+      - '.github/workflows/sm86.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sm86-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform: windows-x64
+          - os: ubuntu-24.04
+            platform: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: '13.0.2'
+          cache-key: sm86-${{ matrix.os }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CUDA_ARCHITECTURES=86
+          '-DBASALT_MODELS=qwen4exp;inkling2'
+          -DBUILD_TESTING=ON
+          -DWERROR=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          -DPython3_EXECUTABLE="$(python -c 'import sys;print(sys.executable.replace(chr(92),"/"))')"
+      - name: Compile
+        run: cmake --build build --parallel 4
+      - name: CPU tests (no AVX-512 required)
+        run: |
+          mkdir -p build/tmp
+          export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
+          ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
+      - name: Package experimental binaries
+        run: python tools/package_release.py --tag v0.7.1-sm86.candidate --platform "${{ matrix.platform }}" --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sm86-candidate-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload CPU test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sm86-test-logs-${{ matrix.platform }}
+          path: build/Testing/Temporary/
+          if-no-files-found: ignore
