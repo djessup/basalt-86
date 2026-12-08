@@ -2405,6 +2405,9 @@ if(BUILD_TESTING)
     tests/kernels/route_lossy_test.cpp)
   target_include_directories(kernels_header_tests PRIVATE include)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
+  add_executable(e4m3_bits_test tests/kernels/e4m3_bits_test.cpp)
+  target_include_directories(e4m3_bits_test PRIVATE include)
+  basalt_cpu_test(NAME e4m3_bits_test COMMAND e4m3_bits_test)
 endif()
 
 add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
@@ -2773,6 +2776,11 @@ if(BUILD_TESTING)
   target_link_libraries(stq_pair1_parity PRIVATE kernels_cpu)
   basalt_cpu_test(NAME stq_pair1_parity COMMAND stq_pair1_parity)
   set_tests_properties(stq_pair1_parity PROPERTIES TIMEOUT 300)
+  if(WIN32)
+    # The hosted Windows runner can still be passing the higher-rate cases at 300 seconds.
+    # Reserve the four CPU test slots used in CI for the full scalar and AVX2 comparisons.
+    set_tests_properties(stq_pair1_parity PROPERTIES TIMEOUT 600 PROCESSORS 4)
+  endif()
   # the EXL3 experts' GPU decode and the prompt path's dequantizer against the same reference (--bench: timings)
   add_executable(exl3_gpu_parity tests/kernels/exl3_gpu_parity.cpp)
   target_include_directories(exl3_gpu_parity PRIVATE ${_gpu_include_directories})
