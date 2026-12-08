@@ -403,6 +403,44 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
             }
         }
 }
+#if BASALT_CUDA_CC == 86
+// Reference FP8 prefill up projection: preserve the E4M3 codes and per-row scales.
+// Each warp owns one output feature, so no cross-token accumulation or global scratch.
+__device__ __forceinline__ float uq_e4m3_sm86(uint8_t code) {
+    const unsigned e = (code >> 3) & 15u, m = code & 7u;
+    if (e == 15 && m == 7) return __uint_as_float(0x7fc00000u);
+    const float v = e == 0 ? float(m) * (1.f / 512.f)
+                           : __uint_as_float(((e + 120u) << 23) | (m << 20));
+    return code & 128u ? -v : v;
+}
+__global__ void gr_up_mix_f8_sm86(const int8_t* lq, const float* ls, const int8_t* wq,
+                                    const uint16_t* ws, const uint16_t* R, const float* rs,
+                                    const float* w, float* mixed, uint16_t* mixed16,
+                                    uint16_t* mixed_h, int64_t T) {
+    const int lane = threadIdx.x & 31;
+    const int64_t t = blockIdx.y;
+    const int d = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (t >= T || d >= N) return;
+    float sum = 0.f;
+    for (int s = 0; s < HC; ++s) {
+        const int row = s * N + d;
+        float dot = 0.f;
+        for (int k = lane; k < LR; k += 32)
+            dot = fmaf(uq_e4m3_sm86((uint8_t) lq[t * LR + k]),
+                       uq_e4m3_sm86((uint8_t) wq[(size_t) row * LR + k]), dot);
+        dot = warp_sum(dot) * ls[t] * bfv(ws[row]);
+        sum = fmaf(bfv(R[t * D + row]) * rs[t * HC + s] * w[row], sigm(dot), sum);
+    }
+    if (lane == 0) {
+        const int64_t i = t * N + d;
+        const float v = sum / (float) HC;
+        if (mixed) mixed[i] = v;
+        if (mixed16) mixed16[i] = bf(v);
+        if (mixed_h) mixed_h[i] = hf(v);
+    }
+}
+#endif
+
 // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token
 // F8: E4M3 codes of the FP32 values with the scale amax / 448 (fp8_a8_quantize's), in place of the int8 image of the
 // BF16 rows
@@ -1062,6 +1100,14 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
     if (T <= 0) return;
     gr_silu_q_kernel<F8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, lq, ls, T);
     check("gr_silu_q");
+#if BASALT_CUDA_CC == 86
+    if constexpr (F8) {
+        gr_up_mix_f8_sm86<<<dim3((N + 7) / 8, (unsigned) T), 256, 0, (cudaStream_t) stream>>>(
+            lq, ls, wq, (const uint16_t*) ws, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        check("gr_up_mix_f8_sm86");
+        return;
+    }
+#endif
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
     gr_up_mix_q_kernel<F8><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16,
                                                                           mixed_h, T);
