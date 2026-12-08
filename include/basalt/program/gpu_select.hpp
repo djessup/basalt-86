@@ -48,7 +48,7 @@ bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err);
 
 /// Whether the card can be the main card: compute capability 12.0, or unknown (nothing to check against).
 bool gpu_main_supported(const GpuCard& c);
-/// Whether the card can be a second card: as the main card, or 8.9 in a build with -DPEER_ADA=ON.
+/// Whether this build includes the peer kernels for the card's capability.
 bool gpu_peer_supported(const GpuCard& c);
 
 /// "GPU 1 (RTX 5060 Ti)": the visible number the user types, and the name when known.
@@ -74,6 +74,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89
+    bool peer_ampere = false;       ///< its peers' kernels are among those a -DPEER_AMPERE=ON build compiles for sm_86
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the

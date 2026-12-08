@@ -241,6 +241,31 @@ int main() {
         CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; peer takes sm_89 in a -DPEER_ADA=ON build");
 #endif
     }
+    {
+        const std::vector<GpuCard> v = {card(0, "main", kOursMajor, kOursMinor, 960, 16), card(1, "RTX 3070 Ti", 8, 6, 608, 8)};
+        const GpuModes qwen{4, 8, 0, true, true};
+        const GpuModes other{4, 8, 0, true};
+        GpuChoice two;
+        two.cards = {0, 1};
+        two.mode = GpuMode::Peer;
+        CHECK_STR(check_gpu_modes(two, "Qwen4", qwen, v), "");
+        if (kOurs == "sm_86") {
+            CHECK_STR(cards(pick("1", v)), "1");
+            CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
+            CHECK_STR(cards(pick("0,1", v, "split")), "0,1");
+            CHECK_STR(check_gpu_modes(two, "Other", other, v), "");
+        } else {
+            CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3070 Ti) is sm_86; the main card must be " + kOurs);
+            CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: GPU 1 (RTX 3070 Ti) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
+            CHECK_STR(pick("0,1", v, "tensor").error, "gpu-mode tensor: GPU 1 (RTX 3070 Ti) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
+            CHECK_STR(check_gpu_modes(two, "Other", other, v), "gpu-mode peer: GPU 1 (RTX 3070 Ti) is sm_86; Other runs peer on " + kOurs + " cards");
+#if defined(BASALT_PEER_AMPERE)
+            CHECK_STR(cards(pick("all", v, "peer")), "0,1");
+#else
+            CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 3070 Ti) is sm_86; peer takes sm_86 in a -DPEER_AMPERE=ON build");
+#endif
+        }
+    }
     // A laptop's own card beside a desktop card in an enclosure: the order is the user's, and unset is GPU 0 alone.
     {
         const std::vector<GpuCard> v = {card(0, "RTX 5080 Laptop GPU", kOursMajor, kOursMinor, 896, 16), card(1, "RTX 5090", kOursMajor, kOursMinor, 1792, 32)};
