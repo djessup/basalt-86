@@ -1,0 +1,39 @@
+name: SM86 Docker build
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/sm86-docker.yml
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/sm86-docker.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sm86-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build the Ampere image
+        run: >-
+          docker build
+          --build-arg BASALT_CUDA_ARCH=86
+          --build-arg 'BASALT_MODELS=qwen4exp;inkling2'
+          --tag basalt-sm86:ci .
+      - name: Check the engine starts in the runtime image
+        run: docker run --rm --network none --entrypoint basalt basalt-sm86:ci --version
