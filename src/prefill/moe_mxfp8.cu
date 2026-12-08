@@ -53,6 +53,7 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
 __device__ __forceinline__ void e4m3x4_to_f16x2_pair(unsigned w, unsigned& lo, unsigned& hi) {
     const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
     const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w >> 16), __NV_E4M3);
@@ -62,6 +63,8 @@ __device__ __forceinline__ void e4m3x4_to_f16x2_pair(unsigned w, unsigned& lo, u
 __device__ __forceinline__ float ue8m0_scale_f32(unsigned byte) {
     return byte == 0u ? 0.0f : __uint_as_float(byte << 23);
 }
+#endif
+
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
