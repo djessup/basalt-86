@@ -6,10 +6,12 @@
 # Build from the repository root:
 #   docker build -t basalt .
 #
-# The host needs an NVIDIA Blackwell GPU (compute capability 12.0) and a driver
-# of the R580 branch or newer. The GPU reaches the container through the NVIDIA
-# container runtime. Building needs no GPU: the engine is compiled for sm_120
-# with no device present, and nothing runs CUDA during the build.
+# Build an x64 Ampere candidate with:
+#   docker build --build-arg BASALT_CUDA_ARCH=86 --build-arg 'BASALT_MODELS=qwen4exp;inkling2' -t basalt-sm86 .
+#
+# The host GPU must match the image's compute capability and its driver must
+# support the CUDA runtime. The NVIDIA container runtime exposes the GPU.
+# No GPU is needed to build the image.
 #
 # The tree inside the image is a release archive's, with the venv already
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
@@ -34,6 +36,7 @@ FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 # Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
 ARG BASALT_MODELS=all
+ARG BASALT_CUDA_ARCH
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -43,7 +46,9 @@ RUN apt-get update \
 WORKDIR /opt/basalt
 COPY . /opt/basalt/
 
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
+RUN set -- \
+    && if [ -n "${BASALT_CUDA_ARCH}" ]; then set -- "-DCMAKE_CUDA_ARCHITECTURES=${BASALT_CUDA_ARCH}"; fi \
+    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" "$@" \
     && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir -r requirements.txt
