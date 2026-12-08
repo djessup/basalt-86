@@ -2,7 +2,9 @@ name: SM86 candidate build
 
 on:
   push:
-    branches: [feat/sm86-core]
+    branches: [main]
+  pull_request:
+    branches: [main, feat/m0-foundation, feat/sm86-core]
     paths:
       - 'src/**'
       - 'include/**'
@@ -10,6 +12,8 @@ on:
       - 'CMakeLists.txt'
       - 'tests/**'
       - 'tools/**'
+      - 'requirements.txt'
+      - '.github/actions/toolchain/**'
       - '.github/workflows/sm86.yml'
   workflow_dispatch:
 
@@ -17,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sm86-${{ github.ref }}
+  group: sm86-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
