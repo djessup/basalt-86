@@ -761,6 +761,10 @@ Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64
 Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes) {
     Route r;
     if (tokens <= kGemvMaxT) return r;
+#if BASALT_CUDA_CC == 86
+    // The large-token path is also tiled GEMV on this architecture.
+    return r;
+#endif
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, ws_bytes);
@@ -785,6 +789,30 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
+#if BASALT_CUDA_CC == 86
+    // Reuse the existing exact INT32 DP4A dot path for successive token groups.
+    // The activation scales are in the full plane's tail, not in each slice.
+    const float* scales = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    const size_t esz = epi == Epilogue::StoreBF16 ? sizeof(uint16_t) : sizeof(float);
+    for (int64_t t = 0; t < tokens; t += kGemvMaxT) {
+        Args p{};
+        p.nseg = nseg;
+        p.ntok = (int) std::min<int64_t>(kGemvMaxT, tokens - t);
+        p.a_scale = scales + t;
+        p.epi = (int) epi;
+        for (int i = 0; i < nseg; ++i) {
+            const Segment& s = seg[i];
+            p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;
+            p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols),
+                        static_cast<uint8_t*>(s.dst) + t * s.ld_dst * esz, s.ld_dst, (int) s.rows, 0, nullptr};
+        }
+        const unsigned grid = (unsigned) ((rows + GV_WARPS - 1) / GV_WARPS);
+        gemv_kernel<kGemvMaxT><<<grid, GV_WARPS * 32, 0, st>>>(
+            p, static_cast<const int8_t*>(act) + t * w_cols, w_cols);
+        ck("sm86 gemm");
+    }
+    return;
+#endif
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {
