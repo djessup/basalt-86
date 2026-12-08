@@ -33,7 +33,7 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
             pv[1] = tok;
         }
         return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
-                                         m.ple_emb_host[buf] + a * N, pe);
+                                         m.ple_emb_host[buf] + a * N, pe, &ple_pages_done);
     };
     constexpr int64_t kPerThread = 2048;
     const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
@@ -55,6 +55,12 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
     if (!ple_pending) return true;
     ple_pending = false;
     const auto tp = Clock::now();
+    uint64_t seen = run.ple_pages_done.load(std::memory_order_relaxed);
+    while (ple_next.wait_for(std::chrono::milliseconds(250)) == std::future_status::timeout) {
+        const uint64_t completed = run.ple_pages_done.load(std::memory_order_relaxed);
+        if (completed != seen) core::progress_beat();
+        seen = completed;
+    }
     if (!ple_next.get()) {
         err = ple_next_err;
         return false;
