@@ -1,0 +1,34 @@
+name: Ampere smoke harness tests
+
+on:
+  push:
+    branches: [feat/m0-foundation]
+    paths:
+      - 'tools/ampere_smoke.py'
+      - 'tools/test_ampere_smoke.py'
+      - '.github/workflows/ampere-smoke.yml'
+  pull_request:
+    paths:
+      - 'tools/ampere_smoke.py'
+      - 'tools/test_ampere_smoke.py'
+      - '.github/workflows/ampere-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: python -m unittest tools.test_ampere_smoke -v
