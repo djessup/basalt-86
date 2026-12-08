@@ -14,7 +14,7 @@ Record exact candidate and baseline git SHAs, build flags, compiler/CUDA/driver 
 - Compare speculation off, supported small windows, and auto. Do not assume every model supports every window.
 - Test cold and warm prefixes, partial prefix reuse, cancellation, context overflow, repeated requests and concurrent requests.
 - Measure CPU and GPU utilisation, peak RAM/VRAM, SSD expert reads, memory faults, expert tier hit/miss rates, verification time and passes/s, power and throttling.
-- For CPU ISA changes, test each valid dispatch path with identical weights and activations. Check CPUID and OS state, including XCR0 where necessary. Never assume AVX-512 is present from processor model or BIOS settings alone.
+- For CPU ISA changes, test each valid dispatch path with identical weights and activations. Check CPUID and OS state, including XCR0 where necessary. The reference host does not expose AVX-512; do not require or enable it. Retain existing upstream paths for other hosts. Test AVX2 and AVX-VNNI only when runtime detection permits.
 
 ## Comparison procedure
 
