@@ -2405,6 +2405,9 @@ if(BUILD_TESTING)
     tests/kernels/route_lossy_test.cpp)
   target_include_directories(kernels_header_tests PRIVATE include)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
+  add_executable(e4m3_bits_test tests/kernels/e4m3_bits_test.cpp)
+  target_include_directories(e4m3_bits_test PRIVATE include)
+  basalt_cpu_test(NAME e4m3_bits_test COMMAND e4m3_bits_test)
 endif()
 
 add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp

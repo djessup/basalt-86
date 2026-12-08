@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/kernels/e4m3_bits.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
