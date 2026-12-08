@@ -43,7 +43,16 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
     bk::e2m1x8_bf16x2_via_f16(e2m1_word(i), t);
     for (int k = 0; k < 4; ++k) {
         unsigned d;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(t[k]), "r"(bk::e4m3x2_bf16x2_via_f16(s | (s << 8))));
+#else
+        const unsigned sc_ref = bk::e4m3x2_bf16x2_via_f16(s | (s << 8));
+        const float lo = __uint_as_float((t[k] & 0xffffu) << 16) * __uint_as_float((sc_ref & 0xffffu) << 16);
+        const float hi = __uint_as_float(t[k] & 0xffff0000u) * __uint_as_float(sc_ref & 0xffff0000u);
+        const unsigned low = __bfloat16_as_ushort(__float2bfloat16_rn(lo));
+        const unsigned high = __bfloat16_as_ushort(__float2bfloat16_rn(hi));
+        d = low | (high << 16);
+#endif
         got[4 * i + k] = h[k];
         alt[4 * i + k] = d;
     }
