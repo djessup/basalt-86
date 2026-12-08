@@ -407,11 +407,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
 // Reference FP8 prefill up projection: preserve the E4M3 codes and per-row scales.
 // Each warp owns one output feature, so no cross-token accumulation or global scratch.
 __device__ __forceinline__ float uq_e4m3_sm86(uint8_t code) {
-    const unsigned e = (code >> 3) & 15u, m = code & 7u;
-    if (e == 15 && m == 7) return __uint_as_float(0x7fc00000u);
-    const float v = e == 0 ? float(m) * (1.f / 512.f)
-                           : __uint_as_float(((e + 120u) << 23) | (m << 20));
-    return code & 128u ? -v : v;
+    return __uint_as_float(basalt::kernels::e4m3_f32_bits(code));
 }
 __global__ void gr_up_mix_f8_sm86(const int8_t* lq, const float* ls, const int8_t* wq,
                                     const uint16_t* ws, const uint16_t* R, const float* rs,

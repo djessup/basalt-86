@@ -5,11 +5,7 @@
 // Not a throughput kernel. Quality and GPU parity must be measured before pack enablement.
 
 __device__ __forceinline__ float sm86_e4m3(uint8_t code) {
-    const unsigned e = (code >> 3) & 15u, m = code & 7u;
-    if (e == 15 && m == 7) return __uint_as_float(0x7fc00000u);
-    const float v = e == 0 ? float(m) * (1.f / 512.f)
-                            : __uint_as_float(((e + 120u) << 23) | (m << 20));
-    return code & 128u ? -v : v;
+    return __uint_as_float(e4m3_f32_bits(code));
 }
 __device__ __forceinline__ float sm86_bf(uint16_t v) {
     return __uint_as_float(unsigned(v) << 16);
