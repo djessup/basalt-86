@@ -146,9 +146,9 @@ int seam_cases() {
     check(have_cwd, "absolute_path of the current directory");
     if (have_cwd && basalt::platform::set_working_dir(dir) == 0) {
         std::string here;
-        check(basalt::platform::absolute_path(".", here) && slashes(here) == slashes(dir),
-              "set_working_dir took the UTF-8 path");
         const std::string base = tail(file);
+        check(basalt::platform::absolute_path(base, here) && slashes(here) == slashes(file),
+              "set_working_dir took the UTF-8 path");
         check(read_file(base, bytes), "a path relative to it opens");
         check(basalt::platform::set_working_dir(back) == 0, "back to the directory we came from");
     } else {
