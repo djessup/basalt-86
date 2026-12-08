@@ -98,6 +98,7 @@ struct Job {
 
 struct TicketState {
     uint32_t pending = 0;  // jobs not yet completed
+    uint32_t completed = 0;  // pages whose bytes were delivered successfully
     std::vector<std::pair<uint32_t, uint8_t*>> split;  // rows read in two parts: cached from `dst` on collect
 };
 
@@ -291,7 +292,10 @@ struct PleReader::Impl {
             if (u.bytes == row_bytes) cache.insert(u.row, buf + u.in_page);
         }
         auto it = tickets.find(j.ticket);
-        if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+        if (it != tickets.end() && it->second.pending > 0) {
+            --it->second.pending;
+            ++it->second.completed;
+        }
         j.uses.clear();
         free_slots.push_back(s);
         return true;
@@ -674,15 +678,21 @@ bool PleReader::ready(Ticket t) const {
     return it == m.tickets.end() || it->second.pending == 0 || !m.error.empty();
 }
 
-bool PleReader::collect(Ticket t, std::string& err) {
+bool PleReader::collect(Ticket t, std::string& err, std::atomic<uint64_t>* completed) {
     Impl& m = *impl_;
     const double start = now_us();
     std::unique_lock<std::mutex> lk(m.mu);
     auto it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
+    uint32_t reported = 0;
     const auto done = [&] {
         const auto current = m.tickets.find(t.id);
-        return current == m.tickets.end() || current->second.pending == 0;
+        if (current == m.tickets.end()) return true;
+        if (completed != nullptr && current->second.completed > reported) {
+            completed->fetch_add(current->second.completed - reported, std::memory_order_relaxed);
+            reported = current->second.completed;
+        }
+        return current->second.pending == 0;
     };
     // Spin before sleeping: a decode ticket completes within a few page reads, and a thread woken from the
     // condition variable resumes late and often on another core. The lock is only taken when the worker signals.
