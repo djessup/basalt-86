@@ -33,9 +33,11 @@ Upstream CONTRIBUTING.md and AGENTS.md remain the default rules. For this fork o
 | M2 | Correctness and reliability | Kernel parity, memory layout checks, cancellation and timeout tests |
 | M3 | Prefill | Quantization-specific MMQ/MMA paths; paired prefill and decode results |
 | M4 | Decode | Fused kernels with reference parity and paired measurements |
-| M5 | CPU SIMD | Feature-dispatched CPU kernels; exact/reference checks |
+| M5 | CPU SIMD | Retain AVX2 and AVX-VNNI; optimize supported dispatch/pool only; no new AVX-512 work |
 | M6 | Adaptive scheduling | Calibrated CPU/PCIe/GPU scheduling; no silent approximation |
 | M7 | Multi-GPU | Homogeneous SM86 and optional heterogeneous peer validation |
 | M8 | Distribution | Native Windows, Linux and Docker; tested instructions |
 
 Target profiles: SM86 8 GiB (primary RTX 3070 Ti, i7-12700K, 64 GiB host RAM), 12 GiB, 16–24 GiB, and multiple cards. Hardware availability determines which gates can actually be validated. No production-readiness claim until those gates pass.
+
+CPU scope: the primary host has not exposed AVX-512. Preserve existing upstream AVX-512 code, but do not import new AVX-512-specific patches or require it for SM86 execution. Confirm AVX-VNNI by runtime detection before use; keep the AVX2 fallback.
