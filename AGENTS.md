@@ -14,3 +14,7 @@ Basalt is a local inference engine built for NVIDIA Blackwell (sm_120) on Linux 
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
+
+## Basalt-86 fork scope
+
+For work on this fork, read [Ampere engineering scope](docs/ampere/engineering.md), [candidate patch manifest](docs/ampere/patch-manifest.md) and [validation protocol](docs/ampere/validation.md). The engineering scope explicitly supersedes the upstream Blackwell-only restriction and permits controlled architecture dispatch and benchmark/deployment tools. All other upstream rules remain in force. Record source provenance and test status, never claim unexecuted tests passed, and push small commits only to the user-authorized fork.
