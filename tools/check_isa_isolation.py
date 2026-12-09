@@ -4,7 +4,11 @@
 Two things run without a CPU check: any object that is not a dedicated AVX-512 kernel file, and the
 static initializers of every object (they run before main). So the check fails on an AVX-512
 instruction (EVEX prefix) in either of those. A function that tests MSVC's `__isa_available` before
-its vector loop is already guarded by the compiler and passes. Usage: check_isa_isolation.py BUILD_DIR [--list]
+its vector loop is already guarded by the compiler and passes.
+
+In --avx-vnni mode, check a full x64 build for VEX-encoded dot products. Each dispatched AVX-VNNI expert object
+must contain its instructions, and unguarded fallback objects and static initializers cannot contain them.
+Usage: check_isa_isolation.py BUILD_DIR [--list] [--avx-vnni]
 """
 import concurrent.futures
 import os
@@ -21,6 +25,14 @@ MSVC_EXPERT_OBJ = re.compile(r"(?:^|/)kernels_cpu\.dir/(?:[^/]+/)?expert\.obj$")
 # EVEX-encoded instructions start with byte 0x62 in 64-bit mode, whatever registers they name.
 # A long instruction wraps onto continuation lines that carry no mnemonic, so the mnemonic is required.
 EVEX = re.compile(r"^\s*[0-9a-f]+:[\t ]+62 [0-9a-f ]*\t\s*[a-z]")
+VEX_VNNI = re.compile(
+    r"^\s*[0-9a-f]+:[\t ]+c[45](?: [0-9a-f]{2})*[\t ]+(?:\{vex\}[\t ]+)?"
+    r"vpdp(?:busd|wssd|bssd|bsud|buud)s?\b"
+)
+AVX_VNNI_OBJECTS = {
+    "iq_avx2_vnni", "iq1_avx2_vnni", "mxfp4_avx2_vnni", "nvfp4_avx2_vnni", "nvfp4_avx2_dpbusd",
+    "q2_avx2_vnni", "stq_pair_avx2_vnni",
+}
 STATIC_INIT = re.compile(r"^\?\?__E|^_GLOBAL__sub_I_|^__cxx_global_var_init|^_GLOBAL__I_")
 
 
@@ -38,7 +50,7 @@ def disassembler():
     return str(win) if win.exists() else sys.exit("no objdump found")
 
 
-def scan(tool, obj):
+def scan(tool, obj, instruction=EVEX):
     res = subprocess.run([tool, "-d", "-r", str(obj)], capture_output=True, encoding="utf-8", errors="replace", check=False)
     if res.returncode != 0:
         msg = res.stderr.strip() or f"exit status {res.returncode}"
@@ -51,9 +63,9 @@ def scan(tool, obj):
         m = re.match(r"[0-9a-f]+ <(.+)>:", line)
         if m:
             sym = m.group(1)
-        elif sym and "__isa_available" in line:
+        elif instruction is EVEX and sym and "__isa_available" in line:
             guarded.add(sym)
-        elif sym and EVEX.match(line):
+        elif sym and instruction.match(line):
             found.setdefault(sym, [0, line.strip()])[0] += 1
     return {k: v for k, v in found.items() if k not in guarded}
 
@@ -61,10 +73,13 @@ def scan(tool, obj):
 def main(argv=None):
     argv = sys.argv if argv is None else argv
     if len(argv) < 2:
-        print("usage: check_isa_isolation.py BUILD_DIR [--list]", file=sys.stderr)
+        print("usage: check_isa_isolation.py BUILD_DIR [--list] [--avx-vnni]", file=sys.stderr)
         return 2
     build = pathlib.Path(argv[1])
     listing = "--list" in argv[2:]
+    vnni = "--avx-vnni" in argv[2:]
+    instruction = VEX_VNNI if vnni else EVEX
+    isa = "AVX-VNNI" if vnni else "AVX-512"
     if not build.is_dir():
         print(f"build directory not found: {build}", file=sys.stderr)
         return 1
@@ -76,18 +91,28 @@ def main(argv=None):
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         try:
-            results = list(pool.map(lambda o: (o, scan(tool, o)), objs))
+            results = list(pool.map(lambda o: (o, scan(tool, o, instruction)), objs))
         except RuntimeError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
+    fast_objects = set()
     for obj, hits in results:
-        dedicated = is_dedicated_avx512(obj)
+        name = pathlib.Path(obj.stem).stem  # both MSVC foo.obj and Ninja foo.cpp.obj / foo.cpp.o
+        vnni_object = vnni and name in AVX_VNNI_OBJECTS
+        dedicated = vnni_object or is_dedicated_avx512(obj)
         for sym, (n, first) in hits.items():
             wrong = not dedicated or bool(STATIC_INIT.match(sym))
             if wrong or listing:
                 print(f"{'WRONG' if wrong else 'kernel'} {obj.name} {sym} ({n}) e.g. {first}")
             bad += wrong
-    print(f"{bad} function(s) outside the dispatched kernels use AVX-512")
+            if vnni_object and not wrong:
+                fast_objects.add(name)
+    print(f"{bad} function(s) outside the dispatched kernels use {isa}")
+    if vnni:
+        missing = AVX_VNNI_OBJECTS - fast_objects
+        for name in sorted(missing):
+            print(f"Missing VEX-encoded dot products in {name}")
+        bad += len(missing)
     return 1 if bad else 0
 
 

@@ -80,7 +80,7 @@ struct LoanReturnState {
 
 /// One trade before a loan or the KV takes the cache's slots from `first` on: `hot`, an expert there that the decoding
 /// slots routed lately, takes slot `to` below `first` from `cold`, a less-routed expert of its layer with a RAM copy,
-/// which takes `hot`'s slot `from`.  `from_ram`: `from` holds no expert (a loan still out laid its buffers there), so
+/// whose next refill may use `hot`'s slot `from`.  `from_ram`: `from` holds no expert (a loan still out laid its buffers there), so
 /// `hot`'s bytes come from its RAM copy.
 struct RoutedTrade {
     int32_t hot = 0, cold = 0, from = 0, to = 0;
@@ -94,6 +94,16 @@ struct RoutedTrade {
 /// routed experts from `first` on.
 int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t* in_ram, const uint8_t* lent_out,
                            int32_t n, int64_t first, std::vector<RoutedTrade>& out);
+
+struct IssuedRoutedTrade {
+    int32_t layer_start;
+    RoutedTrade trade;
+};
+
+// A copied destination may no longer hold its old expert. Publish the new resident only after the stream
+// completes. Reserve the vacated tail slot separately until a loan or shrink takes it.
+void settle_routed_trades(std::vector<int32_t>& residency, const std::vector<IssuedRoutedTrade>& issued,
+                          bool landed, int32_t missing, std::vector<LentEntry>& displaced);
 
 /// Whether a prompt read beside decoding slots can lay its buffers in memory of its own instead of lending cache
 /// slots: `need` bytes must fit in the card's free memory with `reserve` bytes left free after it.  Then no expert

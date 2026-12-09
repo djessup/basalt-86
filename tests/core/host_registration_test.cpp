@@ -2,6 +2,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -88,16 +89,22 @@ int main() {
         // The last range belongs to another registration. Whole registration must fail without taking ownership of it.
         ck(cudaHostRegister(host + 2 * chunk, chunk, cudaHostRegisterPortable | cudaHostRegisterMapped));
         RamPin sliced = pin_ram(host, 3 * chunk, 0, {0, chunk, 2 * chunk, 3 * chunk}, true, &device);
-        require(sliced.sliced && sliced.slices == 2 && sliced.registered_bytes == 2 * chunk, "partial registration ownership");
-        require(sliced.slice_devices.size() == 2, "mapped aliases were lost");
-        for (int i = 0; i < 2; ++i) {
-            void* alias = nullptr;
-            ck(cudaHostGetDevicePointer(&alias, host + i * chunk, 0));
-            require(ram_pin_alias(sliced.slice_starts, sliced.slice_devices, i * chunk + 19) ==
-                    (const uint8_t*) alias + 19, "wrong device alias in a slice");
-            uint8_t from_alias[32]{};
-            ck(cudaMemcpy(from_alias, (const uint8_t*) alias + 19, sizeof from_alias, cudaMemcpyDeviceToHost));
-            require(std::memcmp(from_alias, host + i * chunk + 19, sizeof from_alias) == 0, "mapped alias changed bytes");
+        if (sliced_host_registration()) {
+            require(sliced.sliced && sliced.slices == 2 && sliced.registered_bytes == 2 * chunk, "partial registration ownership");
+            require(sliced.slice_devices.size() == 2, "mapped aliases were lost");
+            for (int i = 0; i < 2; ++i) {
+                void* alias = nullptr;
+                ck(cudaHostGetDevicePointer(&alias, host + i * chunk, 0));
+                require(ram_pin_alias(sliced.slice_starts, sliced.slice_devices, i * chunk + 19) ==
+                        (const uint8_t*) alias + 19, "wrong device alias in a slice");
+                uint8_t from_alias[32]{};
+                ck(cudaMemcpy(from_alias, (const uint8_t*) alias + 19, sizeof from_alias, cudaMemcpyDeviceToHost));
+                require(std::memcmp(from_alias, host + i * chunk + 19, sizeof from_alias) == 0, "mapped alias changed bytes");
+            }
+        } else {
+            require(!sliced.sliced && sliced.slices == 0 && sliced.registered_bytes == 0,
+                    "WSL2 tried sliced registration after a whole registration failure");
+            require(!device && sliced.slice_starts.empty() && sliced.slice_devices.empty(), "WSL2 kept a mapped alias");
         }
         for (int i = 0; i < 3; ++i) roundtrip(host + i * chunk, chunk, cards);
         unpin_ram(host, sliced);

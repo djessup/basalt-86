@@ -1,6 +1,6 @@
-# First SM86 candidate: Windows / Linux
+# SM86 candidate builds
 
-Status: experimental source integration, not an Ampere-validated release. Build candidate workflow: https://github.com/djessup/basalt-86/actions/workflows/sm86.yml. The workflow compiles SM86 on native Windows and Linux, runs CPU-labelled tests excluding AVX-512, and uploads an archive only when those steps pass. CI has no GPU; passing it does not establish inference correctness.
+The candidate workflow builds Windows and Linux binaries from `main`, runs the CPU suite without requiring AVX-512, and uploads passing archives. The same HC8 Qwen4 smoke prompt generated matching token IDs on native Windows and WSL2 on an RTX 3070 Ti. [SM86 candidate workflow](https://github.com/djessup/basalt-86/actions/workflows/sm86.yml)
 
 ## Build locally
 
@@ -9,7 +9,7 @@ Prerequisites: CUDA 13-compatible driver and CUDA 13 toolkit, CMake 3.24+, Ninja
 From PowerShell in a suitable MSVC environment:
 
 ```powershell
-git clone --branch feat/sm86-core https://github.com/djessup/basalt-86.git
+git clone https://github.com/djessup/basalt-86.git
 cd basalt-86
 uv venv --python 3.12
 uv pip install --python .venv\Scripts\python.exe -r requirements.txt
@@ -18,39 +18,50 @@ cmake --build build-sm86 --parallel 6
 ctest --test-dir build-sm86 -L cpu -LE avx512 --output-on-failure
 ```
 
-Linux uses the same CMake flags, Python path .venv/bin/python and appropriate installed tools. Alternatively download the candidate artifact from the successful CI job, extract its inner archive, install its Python requirements and CUDA runtime libraries as described in upstream platforms.md. It is not a portable CUDA runtime bundle.
+On Linux use the same CMake flags with `.venv/bin/python` and the Linux build tools. To use a candidate archive, download it from a passing workflow run, extract its inner archive, and install the Python and CUDA runtime dependencies. [Platform requirements](../platforms.md)
 
-## Initial smoke test
+## Smoke test on the RTX 3070 Ti
 
-Use one request at a time, a 4096-token context, no vision, drafting disabled, and keep some VRAM spare for the Windows desktop. Start with Inkling 2 Mini as an *unvalidated candidate*; its published pack is approximately 19.6 GB. The Giocom source lineage tested it on two RTX 3060s, not this integrated revision or an 8 GiB card.
-
-```powershell
-uvx --from huggingface_hub hf download jesdga/Inkling-2-Mini-Basalt Inkling-2-Mini-NVFP4-MX8.basalt --local-dir models
-.\bin\basalt.exe --help
-.\bin\basalt.exe serve .\models\Inkling-2-Mini-NVFP4-MX8.basalt --gpu 0 --kv int8 --max-context 4096 --max-running 1 --spec 1 --vram-reserve-mib 1024 --ram-reserve-mib 4096 --port 8080
-```
-
-In another PowerShell terminal:
+From the checkout or extracted archive on Windows, use a compatible Qwen4-35B-A3B HC8 pack already on disk. The smoke run uses a shipped prompt fixture and requests four generated tokens.
 
 ```powershell
-$models = Invoke-RestMethod http://127.0.0.1:8080/v1/models
-$id = $models.data[0].id
-$body = @{ model = $id; messages = @(@{role="user"; content="Reply with exactly: Ampere smoke test"}); max_tokens=64; temperature=0 } | ConvertTo-Json -Depth 5
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/chat/completions -ContentType "application/json" -Body $body
+$pack = 'path\to\qwen4-hc8.basalt'
+$ids = (Get-Content .\data\bench\conv.ids -Raw).Trim()
+.\bin\basalt.exe --model $pack --tokens $ids --max-new 4 --max-context 512 --gpu 0 --spec 2 --prefill 64 --kv int8 --mmap-experts --vram-reserve-mib 1024 --ram-reserve-mib 4096 --expert-profile .\data\profiles\qwen4exp-40x256.prof
 ```
 
-Record the entire startup log and response. Stop if the output is corrupt, the process reports illegal access, a GPU trap or a watchdog timeout. Do not run unattended.
+The community Qwen4 HC8 pack used for this test needed normalized metadata because it counted the separate draft block among the main blocks. The software FP8 kernels passed parity. The SM86 loader still rejects packs with FP8 hyperconnection rows, including the official Qwen4 NVFP4 pack. Inkling 2 Mini inference on one 8 GiB card remains unverified.
 
-## Qwen4 pack restrictions
+## Docker image
 
-The current official Qwen4-35B-A3B NVFP4 pack uses FP8 hyperconnection rows whose Blackwell FP8 mix chain is not ported. This candidate refuses those rows explicitly. A compatible HC8/BF16-based pack is required for the first Qwen smoke test. The older ildargiv Qwen4 pack is a candidate to investigate, not a verified compatible download. Do not bypass the refusal. Some other TMA-only paths are guarded with traps if reached; additional dispatch and parity work is necessary.
+The Docker workflow builds the Qwen4 and Inkling 2 image and starts the packaged binary. Run the same check from the checkout root with a Linux Docker daemon. [SM86 Docker workflow](https://github.com/djessup/basalt-86/actions/workflows/sm86-docker.yml)
+
+```sh
+docker build --build-arg BASALT_CUDA_ARCH=86 --build-arg 'BASALT_MODELS=qwen4exp;inkling2' -t basalt-sm86:ci .
+docker run --rm --network none --entrypoint basalt basalt-sm86:ci --version
+```
+
+For GPU inference, use a Linux Docker engine with the NVIDIA container runtime or Docker Desktop with WSL2 GPU support. From PowerShell, bind the same HC8 pack read-only and use the fixture and profile packaged in the image.
+
+```powershell
+$pack = (Resolve-Path -LiteralPath 'path\to\qwen4-hc8.basalt').Path
+$smoke = @'
+ids=$(tr -d '\r\n' < data/bench/conv.ids)
+exec basalt --model /models/qwen4-hc8.basalt --tokens "$ids" \
+    --max-new 4 --max-context 512 --gpu 0 --spec 2 --prefill 64 --kv int8 \
+    --mmap-experts --vram-reserve-mib 1024 --ram-reserve-mib 4096 \
+    --expert-profile data/profiles/qwen4exp-40x256.prof
+'@
+docker run --pull never --rm --network none --gpus all `
+    --mount "type=bind,source=$pack,target=/models/qwen4-hc8.basalt,readonly" `
+    --entrypoint /bin/sh basalt-sm86:ci -ec $smoke
+```
+
+On the RTX 3070 Ti, the image identified compute capability 8.6 and emitted `2 417 9009 7610`. Both native candidate archives produced the same token IDs with this pack and fixture.
 
 ## Open gates
 
-- Successful Windows/Linux build and CPU tests.
-- SM86 GPU parity and end-to-end correctness, including long contexts.
-- Audit static GDN scratch lifetime and verify concurrency before enabling more than one request.
-- Support current FP8 hyperconnection packs without approximation, and check remaining TMA-only dispatch paths.
-- Run paired performance and quality tests before publishing speed claims.
+- Long-context, concurrent request, and mixed-GPU inference.
+- End-to-end inference quality with official FP8 packs.
 
-The default Blackwell build architecture and upstream AVX2/AVX-VNNI/AVX-512 CPU dispatch remain unchanged. The primary host needs no AVX-512. No new AVX-512 features were imported.
+The SM86 candidate uses the upstream AVX2 and AVX-VNNI CPU dispatch on supported hosts.
