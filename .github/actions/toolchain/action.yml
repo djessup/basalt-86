@@ -86,8 +86,27 @@ runs:
       with:
         arch: x64
 
+    - name: Install ccache (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $package = 'ccache-4.13.6-windows-x86_64'
+        $archive = Join-Path $env:RUNNER_TEMP "$package.zip"
+        $digest = '3d7cebb05850ad704e197b3f1d3f0f924ab6c9fdfc561578e146184fe9d89380'
+        Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v4.13.6/$package.zip" -OutFile $archive
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $digest) {
+          throw 'Windows ccache archive SHA-256 mismatch'
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP -Force
+        $directory = Join-Path $env:RUNNER_TEMP $package
+        & (Join-Path $directory 'ccache.exe') --version
+        if ($LASTEXITCODE -ne 0) { throw 'Windows ccache could not start' }
+        $directory >> $env:GITHUB_PATH
+
     - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
       with:
+        # The Windows runner may ship Git Bash without unzip.
+        install: ${{ runner.os == 'Windows' && 'no' || 'detect' }}
         # One key a job. The action saves under <key>-<timestamp> and restores the newest cache whose name starts with
         # <key>-, so a build starts from the last saved build's objects whatever has changed since. The key ends in
         # the architecture so that no job's key is the start of another's (ubuntu-24.04, ubuntu-24.04-arm).
