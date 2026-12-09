@@ -170,6 +170,7 @@ and the expert tiers across both cards.
 Blackwell builds can include sm_89 (Ada) expert kernels with `-DPEER_ADA=ON`. For Qwen4, the experimental `-DPEER_AMPERE=ON`
 option enables an sm_86 (Ampere) expert peer beside a Blackwell main card. Both options default to off. In a native SM86 build, SM86 cards
 already match the main capability and follow the regular same-capability rules.
+The SM86 peer option has build and GPU selection coverage. Live mixed-card inference still needs validation.
 
 - It holds experts and computes their rows with the standard-CUDA kernels (Q8_1/Q2_0, NVFP4 and the GGUF i-quant rows, dp4a
   arithmetic), in a decode window and in a prompt's expert blocks alike. Its rows reach the main card over the host: no
