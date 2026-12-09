@@ -1449,12 +1449,11 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
 // dots (the same bits).  A down item waits for its group's gate/up items (counters, as dm_experts).
 constexpr int kTmaStages = 3;
 constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL down rows, 8 IQ4_XS gate/up rows)
+constexpr int kTmaGuRows = 8, kTmaDownRows = 32;   // also used by the host launcher's layout checks
 // The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: a build for an
 // older peer card compiles none of it, and the host side must not choose kind 1 there (the plain kernel
 // path below covers the same formats).
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-constexpr int kTmaGuRows = 8, kTmaDownRows = 32;
-
 struct DmTmaShared {
     alignas(128) uint8_t stage[kTmaStages][kTmaStage];
     alignas(8) unsigned long long bar[kTmaStages];
