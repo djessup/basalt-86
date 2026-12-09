@@ -5,12 +5,30 @@ namespace basalt::kernels {
 
 int dec_moe_route_blocks(int n_tok, int n_embd) { return 1 + (n_tok * n_embd + kDmThreads - 1) / kDmThreads; }
 
-void dec_moe_route(const DmRouteArgs& a, void* stream) {
+void dec_moe_route(const DmRouteArgs& a, void* stream, bool sm86_split) {
     if (a.n_tok * a.k > kDmCap || a.n_embd % kDmThreads != 0) {
         basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
         std::exit(1);
     }
     const dim3 grid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
+#if BASALT_CUDA_CC == 86
+    if (sm86_split && a.res1 == nullptr && a.n_x == 0 && a.peer_cap == 0 && a.sh_gw == nullptr && !a.kinds &&
+        a.pub_ctr == nullptr) {
+        if (a.mode == 1) {
+            dm_sm86_plan_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+            check("dec_moe_route plan");
+            return;
+        }
+        const auto aligned = [](const void* p) { return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
+        if (a.mode == 2 && !a.rows && aligned(a.x) && aligned(a.x_m)) {
+            dm_sm86_ring_kernel<<<1, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+            check("dec_moe_route ring");
+            return;
+        }
+    }
+#else
+    (void) sm86_split;
+#endif
     dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
     check("dec_moe_route");
 }

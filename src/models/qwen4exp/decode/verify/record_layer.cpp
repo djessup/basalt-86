@@ -427,6 +427,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
+        const bool sm86_split = core::exp_flag("dm_route_sm86") != 0.0;
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
@@ -440,12 +441,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             rp.mode = 2; rp.xq_pub = v_.dm_->xq_pub; rp.kinds = glue_on;
             {
                 PdlScope pp(false);
-                dec_moe_route(rp, v_.ring_hi_);
+                dec_moe_route(rp, v_.ring_hi_, sm86_split);
             }
             cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
             ra.mode = 1;
         }
-        if (!glue_on) dec_moe_route(ra, cs);
+        if (!glue_on) dec_moe_route(ra, cs, sm86_split);
     } else if (route_planned) {
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,

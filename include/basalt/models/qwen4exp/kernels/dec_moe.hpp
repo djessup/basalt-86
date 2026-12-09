@@ -85,7 +85,8 @@ struct DmRouteArgs {
 };
 /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
 int dec_moe_route_blocks(int n_tok, int n_embd);
-void dec_moe_route(const DmRouteArgs& a, void* stream);
+/// The opt-in SM86 kernels handle the split route of a single GPU. Other routes use the common kernel.
+void dec_moe_route(const DmRouteArgs& a, void* stream, bool sm86_split = false);
 
 /// DEC_GLUE & 1: CUDA0's grouped gate/up, SwiGLU and down launches (native_expert_grouped's DEC_GU2=2
 /// chain, the same bits) with the route's VRAM plan built inside the gate/up launch: every block groups the entries
