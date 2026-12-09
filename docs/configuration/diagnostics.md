@@ -116,6 +116,9 @@ other slots' work and must not be summed across slots.
 
 `--exp NAME=VALUE[,...]` sets experiment switches. They carry no stability promise and go away with their experiment.
 
+- `pin_pool=1` pins expert-pool workers in the order selected by `pool-affinity`. Extra workers and workers the OS
+  refuses to pin continue to run under the OS scheduler. The default is OS placement. Cache-group placement for
+  a Hy4-flash layer split takes precedence.
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.

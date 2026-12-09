@@ -1,5 +1,6 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
@@ -131,8 +132,18 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
+    const bool pin = basalt::core::exp_flag("pin_pool") != 0.0;
+    int pinned = 0;
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
+        if (pin && (size_t) i < topo_.worker_cores.size() &&
+            basalt::platform::pin_thread_to_cpus(threads_.back(), {topo_.worker_cores[(size_t) i]})) {
+            ++pinned;
+        }
+    }
+    if (pin) {
+        if (pinned < n_) basalt::log::warn("basalt", "expert pool: pinned %d of %d workers, OS schedules the rest", pinned, n_);
+        else basalt::log::info("basalt", "expert pool: pinned %d workers", pinned);
     }
 }
 
