@@ -327,6 +327,35 @@ class TestPplGate(unittest.TestCase):
 
 
 class TestCheckIsaIsolation(unittest.TestCase):
+    def test_avx_vnni_requires_fast_objects_and_keeps_fallback_clean(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in isa.AVX_VNNI_OBJECTS:
+                (Path(d) / f"{name}.cpp.obj").touch()
+            fallback = Path(d) / "iq_avx2.obj"
+            fallback.touch()
+
+            llvm = "00000000 <dot>:\n  10: c4 e2 65 50 c1 \t{vex}\tvpdpbusd %ymm1, %ymm3, %ymm0\n"
+            gnu = "00000000 <dot>:\n  10:\tc4 e2 67 50 c1 \t{vex} vpdpbssd %ymm1,%ymm3,%ymm0\n"
+            leak = False
+
+            def disasm(argv, **kwargs):
+                name = Path(argv[-1]).name
+                out = gnu if "dpbusd" in name else llvm
+                if name == fallback.name and not leak:
+                    out = out.replace("c4 e2 65", "62 f2 65")
+                return subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+
+            args = ["check_isa_isolation.py", d, "--avx-vnni"]
+            with mock.patch.object(isa, "disassembler", return_value="fake-objdump"), \
+                    mock.patch.object(subprocess, "run", side_effect=disasm), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(isa.main(args), 0)
+                leak = True
+                self.assertEqual(isa.main(args), 1)
+                leak = False
+                (Path(d) / "iq_avx2_vnni.cpp.obj").unlink()
+                self.assertEqual(isa.main(args), 1)
+
     def test_dedicated_avx512_matches_msvc_and_ninja_paths(self):
         for ok in (
             Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/expert.cpp.o"),
