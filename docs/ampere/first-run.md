@@ -30,7 +30,9 @@ $ids = (Get-Content .\data\bench\conv.ids -Raw).Trim()
 .\bin\basalt.exe --model $pack --tokens $ids --max-new 4 --max-context 512 --gpu 0 --spec 2 --prefill 64 --kv int8 --mmap-experts --vram-reserve-mib 1024 --ram-reserve-mib 4096 --expert-profile .\data\profiles\qwen4exp-40x256.prof
 ```
 
-The community Qwen4 HC8 pack used for this test needed normalized metadata because it counted the separate draft block among the main blocks. The software FP8 kernels passed parity. The SM86 loader still rejects packs with FP8 hyperconnection rows, including the official Qwen4 NVFP4 pack. Inkling 2 Mini inference on one 8 GiB card remains unverified.
+The community Qwen4 HC8 pack used for this test needed normalized metadata because it counted the separate draft block among the main blocks. Inkling 2 Mini inference on one 8 GiB card remains unverified.
+
+On SM86, FP8 hyperconnection packs require `--exp fp8_pack_sm86=1`. To try the official Qwen4-35B-A3B NVFP4 pack, set `$pack` to that file and add `--exp fp8_pack_sm86=1 --drafter mtp` to the command. The row-scaled FP8 projection passed CPU-reference parity, and the official pack generated on Windows and WSL2. Served DFlash 2 and a switch to resident experts changed greedy tokens in smoke tests with that pack. [Official NVFP4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/blob/main/Qwen4-35B-A3B-NVFP4.basalt)
 
 ## Docker image
 
