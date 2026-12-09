@@ -72,6 +72,20 @@ int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t*
     return routed;
 }
 
+void settle_routed_trades(std::vector<int32_t>& residency, const std::vector<IssuedRoutedTrade>& issued,
+                          bool landed, int32_t missing, std::vector<LentEntry>& displaced) {
+    for (const auto& [layer_start, trade] : issued) {
+        const int32_t cold = layer_start + trade.cold;
+        residency[(size_t) cold] = missing;
+        if (landed) {
+            residency[(size_t) (layer_start + trade.hot)] = trade.to;
+            displaced.emplace_back(cold, trade.from);
+        } else if (trade.from_ram) {
+            residency[(size_t) (layer_start + trade.hot)] = missing;
+        }
+    }
+}
+
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes) {
     return need_bytes > 0 && free_bytes > reserve_bytes && need_bytes <= free_bytes - reserve_bytes;
 }
