@@ -490,8 +490,9 @@ private:
     basalt::program::KvCeiling kv_ceiling_fit();
     int64_t kv_ceiling();
     void kv_ceiling_note();
-    bool move_routed_below(int64_t first, const char* why, std::string& e,
+    bool move_routed_below(int64_t first, const char* why, std::vector<serve_loans::LentEntry>& displaced, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
+    bool shrink_routed_cache(int64_t keep, const char* why, std::vector<int32_t>& off, std::string& e);
     bool kv_drain(std::string& e);
     /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;

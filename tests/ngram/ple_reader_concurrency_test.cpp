@@ -157,12 +157,33 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             std::vector<ng::PleReader::Ticket> tt, tr;
             for (size_t t = 0; t < T; ++t) tt.push_back(rd.issue(rows.data() + t * kHeads, kHeads, per_token.data() + t * kHeads * rb));
             for (size_t i = 0; i < rows.size(); ++i) tr.push_back(rd.issue(&rows[i], 1, per_row.data() + i * rb));
-            CHECK(rd.collect(tw, err), "whole: %s", err.c_str());
+            std::atomic<uint64_t> completed{0};
+            CHECK(rd.collect(tw, err, &completed), "whole: %s", err.c_str());
+            if (cache == 0) {
+                const uint64_t alignment = basalt::platform::DirectFile::alignment();
+                std::set<uint64_t> pages;
+                for (uint32_t row : rows) {
+                    if (row >= kRows) continue;
+                    const uint64_t offset = kHeader + (uint64_t) row * rb;
+                    for (uint64_t page = offset / alignment; page <= (offset + rb - 1) / alignment; ++page)
+                        pages.insert(page);
+                }
+                CHECK(completed.load() == pages.size(), "foreground ticket reported %llu pages, expected %zu",
+                      (unsigned long long) completed.load(), pages.size());
+            }
             for (auto t : tt) CHECK(rd.collect(t, err), "per token: %s", err.c_str());
             for (auto t : tr) CHECK(rd.collect(t, err), "per row: %s", err.c_str());
             rows_match(rows, per_row.data(), rb, "per row");
             CHECK(whole == per_row, "a window read as one request differs from its rows read one by one");
             CHECK(per_token == per_row, "a window read token by token differs from its rows read one by one");
+        }
+        if (cache > 0) {
+            const uint32_t row = 0;
+            std::vector<uint8_t> out(rb);
+            CHECK(rd.collect(rd.issue(&row, 1, out.data()), err), "prime a row: %s", err.c_str());
+            std::atomic<uint64_t> completed{0};
+            CHECK(rd.collect(rd.issue(&row, 1, out.data()), err, &completed), "collect cached row: %s", err.c_str());
+            CHECK(completed.load() == 0, "a cached row reported direct read completions");
         }
     }
 

@@ -106,6 +106,7 @@ Outcome relend(Cache c, int64_t first1, int64_t first2, bool mask) {
         out[(size_t) i] = 1;
         lent_slot[(size_t) s] = 1;
     }
+    std::vector<IssuedRoutedTrade> issued;
     for (int32_t l = 0; l < c.layers; ++l) {
         const size_t at = (size_t) l * (size_t) c.n;
         std::vector<RoutedTrade> tr;
@@ -122,12 +123,17 @@ Outcome relend(Cache c, int64_t first1, int64_t first2, bool mask) {
                 o.reads_lent_slot = true;
             }
             c.bytes[(size_t) t.to] = t.from_ram ? hot : c.bytes[(size_t) t.from];
-            c.slot[(size_t) hot] = t.to;
-            c.slot[(size_t) cold] = t.from;
+            issued.push_back({(int32_t) at, t});
             ++o.trades;
         }
     }
-    const std::vector<LentEntry> lent2 = lend_from(c, first2);
+    std::vector<LentEntry> displaced;
+    settle_routed_trades(c.slot, issued, true, -1, displaced);
+    auto lent2 = lend_from(c, first2);
+    for (const auto& [expert, slot] : displaced) {
+        c.bytes[(size_t) slot] = kBuffers;
+        lent2.emplace_back(expert, slot);
+    }
     o.table_ok = table_true(c);
     refill(c, lent2);
     o.refill_ok = table_true(c);
@@ -161,6 +167,28 @@ Cache random_cache(int32_t layers, int32_t n, int32_t slots) {
 }  // namespace
 
 int main() {
+    // An early copy landed and a later one failed. Both destinations are unsafe to advertise,
+    // but only the hot expert whose old slot holds a loan has lost its original GPU copy.
+    {
+        const std::vector<IssuedRoutedTrade> issued = {{0, {2, 0, 2, 0, false}}, {0, {3, 1, 3, 1, true}}};
+        Cache c;
+        c.slot = {0, 1, 2, 3};
+        c.bytes = {2, -1, 2, kBuffers};
+        std::vector<LentEntry> displaced;
+        settle_routed_trades(c.slot, issued, false, -1, displaced);
+        CHECK(c.slot == std::vector<int32_t>({-1, -1, 2, -1}));
+        CHECK(table_true(c) && displaced.empty());
+
+        // The copies landed, but the caller might still abandon the shrink or loan. Their unused
+        // tail reservations stay outside the live table even if they never get a later refill.
+        c.slot = {0, 1, 2, 3};
+        c.bytes = {2, 3, 2, kBuffers};
+        settle_routed_trades(c.slot, issued, true, -1, displaced);
+        CHECK(table_true(c) && c.slot == std::vector<int32_t>({-1, -1, 0, 1}));
+        CHECK(displaced == std::vector<LentEntry>({{0, 2}, {1, 3}}));
+        refill(c, displaced);
+        CHECK(table_true(c));
+    }
     // the split: the entries the next loan takes again, and the rest, in their order
     {
         const std::vector<LentEntry> lent = {{3, 90}, {7, 40}, {1, 75}, {9, 60}};

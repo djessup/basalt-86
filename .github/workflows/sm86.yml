@@ -66,6 +66,8 @@ jobs:
           -DPython3_EXECUTABLE="$(python -c 'import sys;print(sys.executable.replace(chr(92),"/"))')"
       - name: Compile
         run: cmake --build build --parallel 4
+      - name: AVX-VNNI expert kernels and AVX2 fallback isolation
+        run: python tools/check_isa_isolation.py build/CMakeFiles/kernels_cpu.dir --avx-vnni
       - name: CPU tests (no AVX-512 required)
         run: |
           mkdir -p build/tmp

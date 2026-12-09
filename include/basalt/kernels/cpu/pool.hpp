@@ -76,7 +76,8 @@ int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are not pinned (the OS places them) and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// The caller sizes the pool (at least one worker). The OS places workers by default; `--exp pin_pool=1` uses the
+    /// selected topology's ordered CPU list. Each worker owns one `ExpertScratch`, so the token path does not allocate.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.

@@ -8,17 +8,20 @@
 //   4. output hashes of both paths (FNV-1a over the three images);
 //   5. unless --no-bench: us per call, TFLOP/s of the product and GB/s of the bytes moved, against the two steps.
 //
-//     build/prefill_hc_up_mix_test [--no-bench]
+//     build/prefill_hc_up_mix_test [--no-bench | --fp8-only]
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -99,6 +102,85 @@ uint64_t hash_out(const Out& o, int64_t T) {
     return x;
 }
 
+double e4m3(uint8_t code) {
+    const int exp = (code >> 3) & 15, frac = code & 7;
+    const double value = exp == 0 ? std::ldexp(double(frac), -9) : std::ldexp(1 + frac / 8.0, exp - 7);
+    return code & 128 ? -value : value;
+}
+
+int fp8_parity() {
+    namespace q4 = basalt::models::qwen4exp;
+    q4::active_shape_index_ref() = q4::kA3bShape;
+    constexpr int F = q4::kA3b.embd, RANK = q4::kA3b.lr, ROWS = HC * F, T = 9;
+    std::mt19937 rng(52);
+    auto noise = [&] { return float(int(rng() % 201) - 100) / 100; };
+    std::vector<float> lo(T * RANK), ls(T), rs(T * HC), norm(ROWS), expected(F), mixed(T * F);
+    std::vector<uint16_t> weights_scale(ROWS), residual(T * ROWS), mixed16(T * F), mixed_h(T * F);
+    std::vector<uint8_t> weights(ROWS * RANK), codes(T * RANK);
+    for (float& x : lo) x = noise() * 4;
+    for (float& x : rs) x = 1 + noise() * 0.3f;
+    for (float& x : norm) x = 1 + noise() * 0.2f;
+    for (uint16_t& x : weights_scale) x = bf16(0.001f * (1 + noise() * 0.5f));
+    for (uint16_t& x : residual) x = bf16(noise());
+    for (uint8_t& x : weights) {
+        x = uint8_t(rng());
+        if ((x & 127) == 127) --x;   // the two NaN codes are excluded from finite weight rows
+    }
+    auto check_cuda = [](cudaError_t code) {
+        if (code != cudaSuccess) { std::printf("FP8 prefill CUDA error: %s\n", cudaGetErrorString(code)); std::exit(1); }
+    };
+    std::vector<void*> buffers;
+    auto upload = [&]<class V>(const std::vector<V>& data) {
+        V* device = nullptr;
+        check_cuda(cudaMalloc((void**) &device, data.size() * sizeof(V)));
+        buffers.push_back(device);
+        check_cuda(cudaMemcpy(device, data.data(), data.size() * sizeof(V), cudaMemcpyHostToDevice));
+        return device;
+    };
+    auto read = [&]<class V>(std::vector<V>& data, const V* device) {
+        check_cuda(cudaMemcpy(data.data(), device, data.size() * sizeof(V), cudaMemcpyDeviceToHost));
+    };
+    auto dlo = upload(lo), dls = upload(ls), drs = upload(rs), dnorm = upload(norm), dout = upload(mixed);
+    auto dws = upload(weights_scale), dr = upload(residual), db = upload(mixed16), dh = upload(mixed_h);
+    auto ds = upload(codes), dw = upload(weights);
+    P::gr_up_mix_f8(dlo, ds, dls, dw, dws, dr, drs, dnorm, dout, db, dh, T, nullptr);
+    check_cuda(cudaDeviceSynchronize());
+    read(codes, ds); read(ls, dls); read(mixed, dout); read(mixed16, db); read(mixed_h, dh);
+
+    double max_abs = 0, max_rel = 0;
+    int rounding_errors = 0;
+    for (int t = 0; t < T; ++t) for (int d = 0; d < F; ++d) {
+        double sum = 0;
+        for (int s = 0; s < HC; ++s) {
+            const int row = s * F + d;
+            double dot = 0;
+            for (int k = 0; k < RANK; ++k)
+                dot += e4m3(codes[t * RANK + k]) * e4m3(weights[row * RANK + k]);
+            const double gate = 1 / (1 + std::exp(-dot * ls[t] * f32(weights_scale[row])));
+            sum += f32(residual[t * ROWS + row]) * rs[t * HC + s] * norm[row] * gate;
+        }
+        const int i = t * F + d;
+        const double ref = sum / HC;
+        const double error = std::abs(mixed[i] - ref);
+        max_abs = std::max(error, max_abs);
+        max_rel = std::max(error / std::max(std::abs(ref), 1e-6), max_rel);
+        const __half_raw half = __float2half_rn(mixed[i]);
+        rounding_errors += !std::isfinite(mixed[i]) || mixed16[i] != bf16(mixed[i]) || mixed_h[i] != half.x;
+    }
+    expect(max_abs < 2e-6 && rounding_errors == 0, "FP8 up projection against the CPU and output rounding");
+    // Replay the last token at offset zero in a single-token launch.
+    P::gr_up_mix_f8(dlo + (T - 1) * RANK, ds, dls, dw, dws, dr + (T - 1) * ROWS, drs + (T - 1) * HC,
+                    dnorm, dout, nullptr, nullptr, 1, nullptr);
+    check_cuda(cudaDeviceSynchronize());
+    read(expected, dout);
+    expect(std::memcmp(expected.data(), mixed.data() + (T - 1) * F, F * sizeof(float)) == 0,
+           "FP8 output is bitwise independent of token position and chunk width");
+    std::printf("FP8 prefill (%d tokens x %d features): max abs %.3g, max rel %.3g, rounding errors %d\n",
+                T, F, max_abs, max_rel, rounding_errors);
+    for (void* buffer : buffers) check_cuda(cudaFree(buffer));
+    return g_fail > 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -106,6 +188,7 @@ int main(int argc, char** argv) {
     const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+    if (argc > 1 && std::string(argv[1]) == "--fp8-only") return fp8_parity();
     const int64_t TM = 27798;   // one chunk of a long prompt
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
