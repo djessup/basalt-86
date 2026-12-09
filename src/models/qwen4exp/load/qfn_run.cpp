@@ -62,7 +62,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
         const bool hc_fp8 = basalt::core::hc_fp8_loaded();
 #if BASALT_CUDA_CC == 86
-        if (hc_fp8) return fatal_start_error(o.model + ": SM86 experimental port requires a pack without Blackwell-only FP8 hyperconnection rows; use an HC8/BF16 pack");
+        if (hc_fp8 && basalt::core::exp_flag("fp8_pack_sm86") == 0.0)
+            return fatal_start_error(o.model + ": SM86 FP8 hyperconnection packs require --exp fp8_pack_sm86=1; use an HC8/BF16 pack for standard SM86 startup");
 #endif
         if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
             (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {

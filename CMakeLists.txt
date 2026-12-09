@@ -2570,6 +2570,9 @@ add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
+if(BASALT_CUDA_CC LESS 90)
+  target_link_libraries(fp8_tma PRIVATE prefill_fp8)
+endif()
 if(BUILD_TESTING)
   # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
   # --bench for us a call, --tiers for tile schedules through the same launcher
