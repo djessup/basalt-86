@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace basalt::kernels { struct Fp8A8Gemm; }
+
 namespace basalt::prefill::fp8 {
 
 /// Bytes of `rows` activation rows of `cols` values (cols a multiple of 64): the codes [rows][cols], then the row
@@ -44,5 +46,8 @@ struct Segment {
 /// One product over up to three weight matrices that share the activations (GDN qkv + z, attention q + k + v): every
 /// segment gets what a gemm of it alone would give (bitwise), in one launch.
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream);
+
+/// Row-scaled E4M3 product on pre-TMA devices, with BF16 weight scales and FP32 output.
+void gemm_row_scaled_f32(const kernels::Fp8A8Gemm& g, float* y, void* stream);
 
 }  // namespace basalt::prefill::fp8

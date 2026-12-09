@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::fp8 {
@@ -343,7 +344,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
 constexpr int kSm86BT = 64, kSm86BR = 64, kSm86BK = 32, kSm86SmemLd = 40;
 struct Sm86Seg {
     const uint8_t* w;
-    const float* w_scale;
+    const void* w_scale;   // one FP32 matrix scale or BF16 scales by row
     void* dst;
     int64_t ld_dst;
     int rows;
@@ -363,7 +364,7 @@ __device__ __forceinline__ void mma_f16_m16n8k16(float* c, unsigned a0, unsigned
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template <bool BF16>
+template <bool BF16, bool RowScaled = false>
 __global__ void __launch_bounds__(128, 2) gemm_sm86_kernel(const Sm86Args p) {
     __shared__ __align__(16) uint16_t sa[kSm86BT][kSm86SmemLd];
     __shared__ __align__(16) uint16_t sb[kSm86BR][kSm86SmemLd];
@@ -439,7 +440,7 @@ __global__ void __launch_bounds__(128, 2) gemm_sm86_kernel(const Sm86Args p) {
         __syncthreads();
     }
 
-    const float ws = sg.w_scale ? *sg.w_scale : 1.0f;
+    const float ws = RowScaled || !sg.w_scale ? 1.0f : *static_cast<const float*>(sg.w_scale);
     const bool add = (p.epi == (int) Epilogue::Add || p.epi == (int) Epilogue::AddBf16);
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
@@ -451,7 +452,22 @@ __global__ void __launch_bounds__(128, 2) gemm_sm86_kernel(const Sm86Args p) {
         for (int nt = 0; nt < 4; ++nt) {
             const int rn = r0 + wn * 32 + nt * 8 + 2 * tig;
             if (rn >= sg.rows) continue;
-            if constexpr (BF16) {
+            if constexpr (RowScaled) {
+                const auto* w_scales = static_cast<const uint16_t*>(sg.w_scale);
+                const float ws0 = __bfloat162float(__ushort_as_bfloat16(w_scales[rn]));
+                const float ws1 = __bfloat162float(__ushort_as_bfloat16(w_scales[rn + 1]));
+                float* dst = static_cast<float*>(sg.dst);
+                if (tm0 < p.ntok) {
+                    float* o = dst + (size_t) tm0 * sg.ld_dst + rn;
+                    o[0] = __fmul_rn(__fmul_rn(acc[mt][nt][0], sc0), ws0);
+                    o[1] = __fmul_rn(__fmul_rn(acc[mt][nt][1], sc0), ws1);
+                }
+                if (tm1 < p.ntok) {
+                    float* o = dst + (size_t) tm1 * sg.ld_dst + rn;
+                    o[0] = __fmul_rn(__fmul_rn(acc[mt][nt][2], sc1), ws0);
+                    o[1] = __fmul_rn(__fmul_rn(acc[mt][nt][3], sc1), ws1);
+                }
+            } else if constexpr (BF16) {
                 uint16_t* dst = static_cast<uint16_t*>(sg.dst);
                 if (tm0 < p.ntok) {
                     float v0 = acc[mt][nt][0] * sc0, v1 = acc[mt][nt][1] * sc0;
@@ -657,6 +673,16 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
 #endif
 }  // namespace
 
+#if BASALT_CUDA_CC < 90
+void gemm_row_scaled_f32(const kernels::Fp8A8Gemm& g, float* y, void* stream) {
+    const int tok_tiles = (g.tokens + kSm86BT - 1) / kSm86BT;
+    const int row_tiles = (g.rows + kSm86BR - 1) / kSm86BR;
+    const Sm86Args p{g.x, g.x_scales, {{g.w, g.w_scales, y, g.rows, g.rows, 0}},
+                    1, g.tokens, g.k, tok_tiles, (int) Epilogue::Store};
+    gemm_sm86_kernel<false, true><<<row_tiles * tok_tiles, 128, 0, (cudaStream_t) stream>>>(p);
+    ck("row-scaled gemm");
+}
+#endif
 
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;

@@ -3,6 +3,7 @@
 #include "basalt/log.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
+#include "basalt/prefill/fp8_gemm.hpp"
 
 #include <cuda.h>
 
@@ -162,7 +163,11 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
     check(g);
+#if BASALT_CUDA_CC < 90
+    basalt::prefill::fp8::gemm_row_scaled_f32(g, y, stream);
+#else
     gemm(g, LinearF32Output{y, g.rows}, (cudaStream_t) stream);
+#endif
 }
 
 void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {

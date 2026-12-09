@@ -323,7 +323,6 @@ int main(int argc, char** argv) {
         const size_t n = (size_t) TMAX * ROWS;
         std::vector<float> out(n);
         g.tokens = TMAX;
-        const ft::Fp8A8Operands p{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, TMAX};
         const auto repeat = [&](const char* name, auto call) {
             int differ = 0;
             size_t first = n;
@@ -350,10 +349,13 @@ int main(int argc, char** argv) {
                             stress, TMAX);
         };
         repeat("fp8_a8_gemm_f32", [&] { bk::fp8_a8_gemm_f32(g, dy, s1); });
+#if BASALT_CUDA_CC >= 90
+        const ft::Fp8A8Operands p{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, TMAX};
         repeat("64x128 2x4 two CTAs a SM", [&] {
             ft::launch_fp8_a8_tma_mma<ft::Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>(p, F32Out{dy, ROWS},
                                                                                        ft::LinearIdentityEpilogue{}, s1);
         });
+#endif
         cudaFree(d1);
         cudaFree(d2);
         cudaFreeHost(host);
@@ -362,6 +364,9 @@ int main(int argc, char** argv) {
     }
 
     if (bench) {
+#if BASALT_CUDA_CC < 90
+        if (tiers) std::printf("tier benchmarks require TMA\n");
+#endif
         cudaEvent_t a, b;
         ck(cudaEventCreate(&a), "event");
         ck(cudaEventCreate(&b), "event");
@@ -370,6 +375,7 @@ int main(int argc, char** argv) {
             const double us = time_us([&] { bk::fp8_a8_gemm_f32(g, dy, nullptr); }, a, b);
             std::printf("bench fp8_a8_gemm_f32 T %d k %d rows %d: %.1f us a call (%.0f TFLOP/s)\n", T, K, ROWS, us,
                         2.0 * T * K * ROWS / us * 1e-6);
+#if BASALT_CUDA_CC >= 90
             if (!tiers) continue;
             Bench bt{{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, T}, dy, full, a, b};
             using ft::Fp8A8TmaMmaSchedule;
@@ -380,6 +386,7 @@ int main(int argc, char** argv) {
             bt.run<Fp8A8TmaMmaSchedule<64, 256, 128, 1, 8, 2, 1>>("64x256 k128 1x8");
             bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 1>>("64x128 k128 1x4 token-fast");
             bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 1, R::RowFast>>("64x128 k128 1x4 row-fast");
+#endif
         }
     }
     cudaFree(dx);
