@@ -30,7 +30,7 @@ $ids = (Get-Content .\data\bench\conv.ids -Raw).Trim()
 .\bin\basalt.exe --model $pack --tokens $ids --max-new 4 --max-context 512 --gpu 0 --spec 2 --prefill 64 --kv int8 --mmap-experts --vram-reserve-mib 1024 --ram-reserve-mib 4096 --expert-profile .\data\profiles\qwen4exp-40x256.prof
 ```
 
-The community Qwen4 HC8 pack used for this test needed normalized metadata because it counted the separate draft block among the main blocks. The software FP8 path passed kernel parity. Full inference with the official FP8 hyperconnection pack and Inkling 2 Mini on one 8 GiB card remains unverified.
+The community Qwen4 HC8 pack used for this test needed normalized metadata because it counted the separate draft block among the main blocks. The software FP8 kernels passed parity. The SM86 loader still rejects packs with FP8 hyperconnection rows, including the official Qwen4 NVFP4 pack. Inkling 2 Mini inference on one 8 GiB card remains unverified.
 
 ## Docker image
 
@@ -41,11 +41,27 @@ docker build --build-arg BASALT_CUDA_ARCH=86 --build-arg 'BASALT_MODELS=qwen4exp
 docker run --rm --network none --entrypoint basalt basalt-sm86:ci --version
 ```
 
-Container inference requires the NVIDIA container runtime, a supported driver, and a mounted model pack. GPU inference in this image remains unverified.
+For GPU inference, use a Linux Docker engine with the NVIDIA container runtime or Docker Desktop with WSL2 GPU support. From PowerShell, bind the same HC8 pack read-only and use the fixture and profile packaged in the image.
+
+```powershell
+$pack = (Resolve-Path -LiteralPath 'path\to\qwen4-hc8.basalt').Path
+$smoke = @'
+ids=$(tr -d '\r\n' < data/bench/conv.ids)
+exec basalt --model /models/qwen4-hc8.basalt --tokens "$ids" \
+    --max-new 4 --max-context 512 --gpu 0 --spec 2 --prefill 64 --kv int8 \
+    --mmap-experts --vram-reserve-mib 1024 --ram-reserve-mib 4096 \
+    --expert-profile data/profiles/qwen4exp-40x256.prof
+'@
+docker run --pull never --rm --network none --gpus all `
+    --mount "type=bind,source=$pack,target=/models/qwen4-hc8.basalt,readonly" `
+    --entrypoint /bin/sh basalt-sm86:ci -ec $smoke
+```
+
+On the RTX 3070 Ti, the image identified compute capability 8.6 and emitted `2 417 9009 7610`. Both native candidate archives produced the same token IDs with this pack and fixture.
 
 ## Open gates
 
 - Long-context, concurrent request, and mixed-GPU inference.
-- End-to-end FP8 pack quality and GPU inference inside the Docker image.
+- End-to-end inference quality with official FP8 packs.
 
 The SM86 candidate uses the upstream AVX2 and AVX-VNNI CPU dispatch on supported hosts.
