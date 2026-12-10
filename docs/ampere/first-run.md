@@ -4,23 +4,29 @@ The candidate workflow builds Windows and Linux binaries from `main`, runs the C
 
 ## Build locally
 
-Prerequisites: CUDA 13-compatible driver and CUDA 13 toolkit, CMake 3.24+, Ninja, Python 3.12+, Visual Studio 2022 C++ tools on Windows (use x64 Native Tools prompt), or the compiler specified in upstream platforms.md on Linux.
+Prerequisites include a CUDA 13-compatible driver, CUDA 13 toolkit, Python 3.12+, and the native toolchain for your platform. [Platform requirements](../platforms.md)
 
-From PowerShell in a suitable MSVC environment:
+On Windows, install Visual Studio 2022 C++ tools and `uv`, then clone the fork. From the checkout root, double-click `Build Basalt-86.cmd` or run it from PowerShell. The launcher sets up x64 MSVC, installs Python packages, and starts fresh when the cached toolchain is incompatible. [Windows build launcher](../../Build%20Basalt-86.cmd)
 
 ```powershell
-git clone https://github.com/djessup/basalt-86.git
-cd basalt-86
-uv venv --python 3.12
-uv pip install --python .venv\Scripts\python.exe -r requirements.txt
-cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 "-DBASALT_MODELS=qwen4exp;inkling2" -DBUILD_TESTING=ON -DWERROR=OFF -DPython3_EXECUTABLE="$PWD/.venv/Scripts/python.exe"
-cmake --build build-sm86 --parallel 6
-ctest --test-dir build-sm86 -L cpu -LE avx512 --output-on-failure
+& '.\Build Basalt-86.cmd'
 ```
 
-On Linux use the same CMake flags with `.venv/bin/python` and the Linux build tools. To use a candidate archive, download it from a passing workflow run, extract its inner archive, and install the Python and CUDA runtime dependencies. [Platform requirements](../platforms.md)
+For a manual Windows build, use an x64 Visual Studio Developer shell and explicitly select MSVC on the first configure. Use a fresh build directory when changing compilers.
+
+```powershell
+uv venv --python 3.12
+uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+cmake -S . -B build-sm86-first-run-msvc -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 "-DBASALT_MODELS=qwen4exp;inkling2" -DBUILD_TESTING=ON -DWERROR=OFF -DPython3_EXECUTABLE="$PWD/.venv/Scripts/python.exe"
+cmake --build build-sm86-first-run-msvc --parallel 6
+ctest --test-dir build-sm86-first-run-msvc -L cpu -LE avx512 --output-on-failure
+```
+
+On Linux use the native build tools and `.venv/bin/python`, and omit the two `cl` flags. To use a candidate archive, download it from a passing workflow run, extract its inner archive, and install the Python and CUDA runtime dependencies.
 
 ## Smoke test on the RTX 3070 Ti
+
+### HC8 pack
 
 From the checkout or extracted archive on Windows, use a compatible Qwen4-35B-A3B HC8 pack already on disk. The smoke run uses a shipped prompt fixture and requests four generated tokens.
 
@@ -32,7 +38,23 @@ $ids = (Get-Content .\data\bench\conv.ids -Raw).Trim()
 
 The community Qwen4 HC8 pack used for this test needed normalized metadata because it counted the separate draft block among the main blocks. Inkling 2 Mini inference on one 8 GiB card remains unverified.
 
-On SM86, FP8 hyperconnection packs require `--exp fp8_pack_sm86=1`. To try the official Qwen4-35B-A3B NVFP4 pack, set `$pack` to that file and add `--exp fp8_pack_sm86=1 --drafter mtp` to the command. The row-scaled FP8 projection passed CPU-reference parity, and the official pack generated on Windows and WSL2. Served DFlash 2 and a switch to resident experts changed greedy tokens in smoke tests with that pack. [Official NVFP4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/blob/main/Qwen4-35B-A3B-NVFP4.basalt)
+### Official NVFP4 pack
+
+This pack uses FP8 hyperconnections, so SM86 requires the experimental opt-in. The CLI needs `--spec 2` or higher for this pack. The command below selects the MTP drafter used for the reference smoke test. [Official Qwen4-35B-A3B NVFP4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/blob/main/Qwen4-35B-A3B-NVFP4.basalt)
+
+```powershell
+$pack = 'path\to\Qwen4-35B-A3B-NVFP4.basalt'
+$ids = (Get-Content .\data\bench\conv.ids -Raw).Trim()
+.\bin\basalt.exe --model $pack --tokens $ids --max-new 4 --max-context 512 --gpu 0 --spec 2 --prefill 64 --kv int8 --mmap-experts --vram-reserve-mib 1024 --ram-reserve-mib 4096 --expert-profile .\data\profiles\qwen4exp-40x256.prof --exp fp8_pack_sm86=1 --drafter mtp
+```
+
+The reference run on the RTX 3070 Ti produced `2 417 12 6330`. The row-scaled FP8 projection passed CPU-reference parity, and the official pack generated on Windows and WSL2.
+
+### Compare expert placement
+
+To try keeping the experts that spill from VRAM in system RAM, replace `--mmap-experts` with `--resident-experts`. Keep the other options fixed for the comparison. Check `experts live in VRAM` in the startup log for the actual VRAM, RAM and SSD split. Loading experts into RAM can add startup time. [Memory floors](../running.md#memory-floors)
+
+The four-token smoke checks startup and generation. Measure longer runs for performance. Served DFlash 2 and a switch to resident experts changed greedy tokens in previous smoke tests with the official pack. [Served DFlash 2 tracking](https://github.com/djessup/basalt-86/issues/28) · [Expert residency tracking](https://github.com/djessup/basalt-86/issues/29)
 
 ## Docker image
 
