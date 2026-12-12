@@ -222,7 +222,7 @@ void run_gdnf(const Layer& L, const float* x, Bufs& b, int T, cudaStream_t s, in
     }
     if (stages & 2) {
         if (g_gdnf == 1) {
-            dec_gdn_rec(a, T, s);
+            dec_gdn_rec(a, T, s, DecRecWorkspace{(size_t) T * ZV, nullptr, 0});
         } else {
             if (fork && g_gdnf == 2) z_side();
             dec_gdn_rec_split(a, T, s);
@@ -448,6 +448,7 @@ bool parity_seg(cudaStream_t s) {
                   *y_r = fbuf((size_t) R * ZV);
             float *h_f1 = fbuf((size_t) R * C), *g_f1 = fbuf((size_t) R * HV), *b_f1 = fbuf((size_t) R * HV),
                   *y_f1 = fbuf((size_t) R * ZV);
+            float* gates_scratch = fbuf((size_t) 2 * R * HV);
             void *yq_r, *yq_f;
             CK(cudaMalloc(&yq_r, (size_t) R * (ZV / 32) * 36 + 64)); CK(cudaMemset(yq_r, 0xff, (size_t) R * (ZV / 32) * 36));
             CK(cudaMalloc(&yq_f, (size_t) R * (ZV / 32) * 36 + 64)); CK(cudaMemset(yq_f, 0xff, (size_t) R * (ZV / 32) * 36));
@@ -466,7 +467,7 @@ bool parity_seg(cudaStream_t s) {
                 a.w_beta = L.wb; a.dt = L.dt; a.ssm_a = L.ssm_a; a.z = d_z + r0 * ZV; a.gamma = L.gamma;
                 a.h = h_f1 + r0 * C; a.gate = g_f1 + r0 * HV; a.beta = b_f1 + r0 * HV; a.y = y_f1 + r0 * ZV;
                 a.yq = (char*) yq_r + r0 * (ZV / 32) * 36; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
-                dec_gdn_rec(a, T[k], s);
+                dec_gdn_rec(a, T[k], s, DecRecWorkspace{(size_t) T[k] * ZV, nullptr, 0});
             }
             // the segment kernels
             float *h_s = fbuf((size_t) R * C), *y_s = fbuf((size_t) R * ZV);
@@ -480,7 +481,8 @@ bool parity_seg(cudaStream_t s) {
                 a.qkv = d_qkv; a.conv_w = L.conv_w; a.x = d_x; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt;
                 a.ssm_a = L.ssm_a; a.z = d_z; a.gamma = L.gamma; a.h = h_f; a.gate = g_f; a.beta = b_f; a.y = y_f;
                 a.yq = yq_f; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
-                dec_gdn_rec_seg(a, d_rows, layer * SF, R, tmax, s);
+                dec_gdn_rec_seg(a, d_rows, layer * SF, R, tmax, s, nullptr, 0, 0,
+                                DecRecWorkspace{(size_t) R * S * HV, gates_scratch, (size_t) 2 * R * HV});
             }
             CK(cudaStreamSynchronize(s));
             long long d = 0;
@@ -556,7 +558,8 @@ bool parity_seg(cudaStream_t s) {
             for (int k = 0; k < nseg; ++k) { CK(cudaFree(sbase[k])); CK(cudaFree(sref[k])); }
             for (void* p : {(void*) d_qkv, (void*) d_z, (void*) d_x, (void*) d_rows, (void*) h_r, (void*) g_r, (void*) b_r,
                             (void*) y_r, (void*) h_f1, (void*) g_f1, (void*) b_f1, (void*) y_f1, yq_r, yq_f, (void*) h_s,
-                            (void*) y_s, (void*) h_f, (void*) g_f, (void*) b_f, (void*) y_f, (void*) d_hL, (void*) d_qL,
+                            (void*) y_s, (void*) h_f, (void*) g_f, (void*) b_f, (void*) y_f, (void*) gates_scratch,
+                            (void*) d_hL, (void*) d_qL,
                             (void*) d_gL, (void*) d_bL})
                 CK(cudaFree(p));
         }
@@ -597,7 +600,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
             dec_gdn_rec_split(a, T, s);
             dec_gdn_rec_norm(a, T, s);
         } else {
-            dec_gdn_rec(a, T, s);
+            dec_gdn_rec(a, T, s, DecRecWorkspace{(size_t) T * ZV, nullptr, 0});
         }
     };
     bool ok = true;
@@ -747,6 +750,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
         SegRow* d_rows = upload(rows);
         float *hs = fbuf((size_t) (W + 5) * C), *gs = fbuf((size_t) (W + 5) * HV), *bs = fbuf((size_t) (W + 5) * HV),
               *ys = fbuf((size_t) (W + 5) * ZV), *qkv2 = nullptr, *z2 = nullptr, *x2 = nullptr;
+        float* gates_scratch = fbuf((size_t) 2 * (W + 5) * HV);
         // the 5-row segment reads rows W.. of its inputs: the first five rows again
         std::vector<float> q2(qkv.begin(), qkv.begin() + (size_t) W * C),
                            zz(z.begin(), z.begin() + (size_t) W * ZV), xx(x.begin(), x.begin() + (size_t) W * N);
@@ -759,12 +763,14 @@ bool parity_wide(cudaStream_t s, bool timing) {
         a.qkv = qkv2; a.conv_w = L.conv_w; a.x = x2; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt; a.ssm_a = L.ssm_a;
         a.z = z2; a.gamma = L.gamma; a.h = hs; a.gate = gs; a.beta = bs; a.y = ys; a.yq = yq; a.C = C; a.n_embd = N;
         a.h_k = HK; a.h_v = HV; a.eps = EPS;
-        dec_gdn_rec_seg(a, d_rows, 0, W + 5, W, s);
+        dec_gdn_rec_seg(a, d_rows, 0, W + 5, W, s, nullptr, 0, 0,
+                        DecRecWorkspace{(size_t) (W + 5) * S * HV, gates_scratch, (size_t) 2 * (W + 5) * HV});
         rec(L.state, 0, 5, h1, g1, b1, y1);   // the 5-row segment alone (same state and inputs as rows 0..4)
         CK(cudaStreamSynchronize(s));
         d += cmp_f("seg wide h", h, hs, (size_t) W * C, ma) + cmp_f("seg wide y", y, ys, (size_t) W * ZV, ma);
         d += cmp_f("seg 5 h", h1, hs + (size_t) W * C, (size_t) 5 * C, ma) + cmp_f("seg 5 y", y1, ys + (size_t) W * ZV, (size_t) 5 * ZV, ma);
-        for (void* p : {(void*) s2, (void*) d_rows, (void*) hs, (void*) gs, (void*) bs, (void*) ys, (void*) qkv2, (void*) z2, (void*) x2})
+        for (void* p : {(void*) s2, (void*) d_rows, (void*) hs, (void*) gs, (void*) bs, (void*) ys, (void*) gates_scratch,
+                        (void*) qkv2, (void*) z2, (void*) x2})
             CK(cudaFree(p));
     }
     // the commit of 12 rows at once against 8 then 4, and against the CPU
@@ -938,6 +944,8 @@ void bench_seg(cudaStream_t s) {
         void* yq;
         CK(cudaMalloc(&h, (size_t) R * C * 4)); CK(cudaMalloc(&g, (size_t) R * HV * 4)); CK(cudaMalloc(&b, (size_t) R * HV * 4));
         CK(cudaMalloc(&y, (size_t) R * ZV * 4)); CK(cudaMalloc(&yq, (size_t) R * (ZV / 32) * 36));
+        float* seg_gates = nullptr;
+        CK(cudaMalloc(&seg_gates, (size_t) 2 * R * HV * sizeof(float)));
         auto stages = [&](int path, int l) {
             if (path == 0) {   // per row, as the batch window ran
                 for (int k = 0; k < R; ++k) {
@@ -957,15 +965,20 @@ void bench_seg(cudaStream_t s) {
             } else {   // dec_gdn_rec per row, or once over the segments
                 DecRecArgs a;
                 a.qkv = d_qkv; a.conv_w = L.conv_w; a.x = d_x; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt;
-                a.ssm_a = L.ssm_a; a.z = d_z; a.gamma = L.gamma; a.h = h; a.gate = g; a.beta = b; a.yq = yq; a.C = C;
+                a.ssm_a = L.ssm_a; a.z = d_z; a.gamma = L.gamma; a.h = h; a.gate = g; a.beta = b; a.y = y; a.yq = yq; a.C = C;
                 a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS; a.early_trigger = false;
-                if (path == 3) { dec_gdn_rec_seg(a, d_rows, (size_t) l * SF, R, 1, s); return; }
+                if (path == 3) {
+                    dec_gdn_rec_seg(a, d_rows, (size_t) l * SF, R, 1, s, nullptr, 0, 0,
+                                    DecRecWorkspace{(size_t) R * S * HV, seg_gates, (size_t) 2 * R * HV});
+                    return;
+                }
                 for (int k = 0; k < R; ++k) {
                     DecRecArgs r = a;
                     r.state = st + ((size_t) k * NL + l) * SF; r.qkv += (size_t) k * C; r.x += (size_t) k * N;
                     r.z += (size_t) k * ZV; r.h += (size_t) k * C; r.gate += (size_t) k * HV; r.beta += (size_t) k * HV;
+                    r.y += (size_t) k * ZV;
                     r.yq = (char*) yq + (size_t) k * (ZV / 32) * 36;
-                    dec_gdn_rec(r, 1, s);
+                    dec_gdn_rec(r, 1, s, DecRecWorkspace{(size_t) r.h_v * S, nullptr, 0});
                 }
             }
         };
@@ -992,6 +1005,7 @@ void bench_seg(cudaStream_t s) {
         std::printf("bench seg S=%d x 1 row (us per layer, graph of %d layers): conv+ab+rec per row %.1f | segment kernels %.1f"
                     " || dec_gdn_rec per row %.1f | dec_gdn_rec_seg %.1f\n",
                     nseg, NL, us[0], us[1], us[2], us[3]);
+        CK(cudaFree(seg_gates));
         CK(cudaFree(st));
     }
 }
@@ -1002,7 +1016,10 @@ int main(int argc, char** argv) {
     int dev = 0;
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));
-    if (p.major < 9) { std::printf("dec_gdn_parity: needs thread-block clusters (compute capability %d.%d)\n", p.major, p.minor); return 77; }
+    if (!(p.major == 8 && p.minor == 6) && p.major < 9) {
+        std::printf("dec_gdn_parity: needs SM86 or thread-block clusters (compute capability %d.%d)\n", p.major, p.minor);
+        return 77;
+    }
     std::printf("%s: %d SMs, L2 %d MB, smem/block opt-in %zu KB\n", p.name, p.multiProcessorCount, p.l2CacheSize >> 20,
                 p.sharedMemPerBlockOptin >> 10);
     cudaStream_t s;

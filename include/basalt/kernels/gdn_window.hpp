@@ -61,11 +61,20 @@ struct DecRecArgs {
     GdnGate gate_act = GdnGate::Sigmoid;
     const int32_t* tree_parent = nullptr;   // optional [n_tok] parent index per node (-1 for root) for tree verify
 };
+/// Caller-owned scratch for the cluster-free GDN wrappers. Capacities count floats. Allocations must outlive queued work
+/// and be made before CUDA Graph capture. `o` remains in DecRecArgs; the segmented wrapper also needs gates scratch.
+struct DecRecWorkspace {
+    size_t o_floats = 0;                    // capacity of DecRecArgs::o: [rows][h_v][S]
+    float* gates_scratch = nullptr;          // [alpha rows][beta rows], each [rows][h_v]
+    size_t gates_scratch_floats = 0;
+};
+
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);
 /// The recurrence of tokens [0, n_tok) from the untouched state; one cluster of four blocks per value head (of the
-/// head map's value heads when a.nk > 0).
-void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
+/// head map's value heads when a.nk > 0). The cluster-free path requires workspace.o_floats to declare enough capacity
+/// for `o` to hold n_tok * S * mapped_heads(a) floats; if `o` is null and `y` is present, `y` is used as that scratch.
+void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream, DecRecWorkspace workspace = {});
 
 /// A window of several sequences ("segments"): each segment is n consecutive rows with its own GDN state.  The table
 /// has one entry per window row (a segment's rows all carry the segment's fields), uploaded to the device per window.
@@ -93,7 +102,8 @@ struct SegDst {
 /// `rows`): `rows` lists the segments' first rows only, and each segment's qkv channels, h, gate and beta go to
 /// dst[k] + {off_c, off_c, off_hv, off_hv} instead of a.h / a.gate / a.beta at its window rows.
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
-                     const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0);
+                     const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0,
+                     DecRecWorkspace workspace = {});
 /// dec_gdn_rec_seg in three launches, the same bits, on the gates dec_gdn_gates wrote for the window's n_tok rows
 /// (`gates`): every segment's conv, q/k L2 norm and h (once per channel), its recurrence (dec_gdn_rec_split's sums, no
 /// clusters, so several segments run in one wave), then dec_gdn_rec_norm over those rows.  a.o: the raw output, laid out

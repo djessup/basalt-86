@@ -360,7 +360,7 @@ static int a3b_parity() {
                 {
                     K::PdlScope ps(false);
                     K::dense_tc_pair(l.ty, l.wq, qkv, NQ, l.ty, l.wz, z, NZ, xq, N, T, s);
-                    K::dec_gdn_rec(l.rec, T, s);
+                    K::dec_gdn_rec(l.rec, T, s, K::DecRecWorkspace{(size_t) T * l.rec.h_v * S, nullptr, 0});
                     if (out) K::dense_tc(l.ty, l.wo, yq, bo, ZV, NO, T, s);
                 }
                 CK(cudaStreamSynchronize(s));
@@ -546,7 +546,7 @@ int main(int argc, char** argv) {
             }
         } else {
             K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, s);
-            K::dec_gdn_rec(ra, T, s);
+            K::dec_gdn_rec(ra, T, s, K::DecRecWorkspace{(size_t) T * ra.h_v * S, nullptr, 0});
             out_proj(w, ra.yq, T, s);
         }
         K::hc_fused_read(hcargs(1, T), s);
@@ -808,7 +808,7 @@ int main(int argc, char** argv) {
                 if (m == kOld) {
                     K::DecRecArgs ra = w.rec; ra.yq = b.xq1;
                     K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, st);
-                    K::dec_gdn_rec(ra, T, st);
+                    K::dec_gdn_rec(ra, T, st, K::DecRecWorkspace{(size_t) T * ra.h_v * S, nullptr, 0});
                     K::dense_tc(w.to, w.wo, b.xq1, b.bo2, NO_IN, 2560, T, st);
                 } else if (m == kOldPair) {
                     K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, st);
