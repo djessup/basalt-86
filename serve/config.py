@@ -15,6 +15,7 @@ from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
+from serve.jsonc import loads as jsonc_loads
 
 
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
@@ -167,14 +168,14 @@ def config_dir(path: str) -> Path:
 
 
 def read_config(path: str) -> dict:
-    """The file's object, of this format and version; ValueError for anything else."""
+    """The file's JSON/JSONC object, of this format and version; ValueError for anything else."""
     try:
         with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
+            raw = jsonc_loads(f.read())
     except OSError as e:
-        raise ValueError(f"cannot read: {e.strerror or e}") from None
+        raise ValueError(f"{path}: cannot read: {e.strerror or e}") from None
     except json.JSONDecodeError as e:
-        raise ValueError(f"not valid JSON: {e}") from None
+        raise ValueError(f"{path}: not valid JSONC at line {e.lineno}, column {e.colno}: {e.msg}") from None
     if not isinstance(raw, dict):
         raise ValueError('expected {"version": ' + str(CONFIG_VERSION) + ', "server": {...}, "engine": {...}, "models": [...]}')
     version = raw.get("version", CONFIG_VERSION)
@@ -194,11 +195,15 @@ def read_config(path: str) -> dict:
 
 
 def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
-    """A --config JSON file {"version": 2, "server": {...}, "engine": {...}, "models": [{...}]}. `server` holds what the
+    """A --config JSON/JSONC file {"version": 2, "server": {...}, "engine": {...}, "models": [{...}]}. `server` holds what the
     whole server shares; `engine` what applies to every model that takes it; each entry of `models` names one model, and
     its settings win over `engine`'s. Engine flags map to values (true: switch, false: off, a list: several values). Paths
     are relative to the file; ValueError for anything else."""
-    raw = read_config(path)
+    return _config_from_data(read_config(path), path, ap)
+
+
+def _config_from_data(raw: dict, path: str, ap: argparse.ArgumentParser) -> ConfigFile:
+    """Apply the v2 shape and option validation to an already-read config object."""
     server, shared, entries = raw.get("server", {}), raw.get("engine", {}), raw["models"]
     for k, v in (("server", server), ("engine", shared)):
         if not isinstance(v, dict):
@@ -631,9 +636,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "
                          "start: N slots cost N times the KV cache (needs --max-running 2 or more)")
     ap.add_argument("--config", metavar="FILE",
-                    help="a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings "
+                    help="a JSON or JSONC file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings "
                          "named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to "
-                         "every model that takes it, a model entry that model's own; a list gives a flag several "
+                         "every model that takes it, a model entry that model's own; JSONC allows comments and trailing commas; a list gives a flag several "
                          "values; the command line wins over it, for every model")
     ap.add_argument("--vision", nargs="?", const="", default="off", type=vision_setting, metavar="MODE|GPU",
                     help="image input: off (default), dynamic (inside the engine: it borrows expert-cache slots "

@@ -28,6 +28,7 @@ from serve.config import (  # noqa: E402
     check_engine_flags,
     engine_flags_of,
     load_config_file,
+    read_config,
     model_settings,
     running_count,
     parse_settings,
@@ -92,6 +93,43 @@ def engine_parser_flags() -> dict:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_jsonc_comments_trailing_commas_and_quoted_markers(self):
+        text = r'''{
+  // A line comment before the version.
+  "version": 2,
+  "models": [
+    {
+      "model": "./model.basalt",
+      "alias": "https://example.test/path//part,}/* literal */",
+      "vision-exe": "C:\\models\\vision,]//file.exe",
+    },
+  ],
+  "engine": { /* shared settings */ "spec": 2, },
+  "server": { "allowed-host": ["host.example:8080",], },
+}'''
+        path = write(text, "comments.profile.jsonc")
+        raw = read_config(path)
+        self.assertEqual(raw["models"][0]["alias"], "https://example.test/path//part,}/* literal */")
+        self.assertEqual(raw["models"][0]["vision-exe"], "C:\\models\\vision,]//file.exe")
+        cfg = load_config_file(path, build_parser())
+        self.assertIn("--spec", cfg.models[0].shared_words)
+        self.assertEqual(cfg.server_argv, ["--allowed-host", "host.example:8080"])
+
+    def test_jsonc_syntax_error_names_path_line_and_column(self):
+        path = write('{\n  "version": 2,\n  "models": [,]\n}', "bad.profile.jsonc")
+        with self.assertRaisesRegex(ValueError, re.escape(path) + r": not valid JSONC at line 3, column \d+:"):
+            read_config(path)
+
+    def test_unterminated_jsonc_block_comment_names_path_and_location(self):
+        path = write('{\n  /* unfinished', "broken.profile.jsonc")
+        with self.assertRaisesRegex(ValueError, re.escape(path) + r": not valid JSONC at line 2, column 3:"):
+            read_config(path)
+
+    def test_jsonc_does_not_turn_an_empty_array_with_a_comma_into_an_empty_array(self):
+        path = write('{"version":2,"models":[,]}', "empty-array.profile.jsonc")
+        with self.assertRaisesRegex(ValueError, "not valid JSONC"):
+            read_config(path)
+
     def test_blocks(self):
         cfg = load_config_file(conf({"version": 2, "server": {"port": 9000, "lazy": False, "allowed-host": ["a", "b"]},
                                      "engine": {"--kv": "int8", "resident-experts": True, "vision": 2},

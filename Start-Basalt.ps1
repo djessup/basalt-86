@@ -22,6 +22,15 @@ if (-not $ModelDir) {
 
 $ProfileDir = Join-Path $BasaltRoot ".basalt-wizard"
 $LastConfig = Join-Path $ProfileDir "last.json"
+$PythonExe = Join-Path $BasaltRoot ".venv\Scripts\python.exe"
+
+if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+    $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pythonCommand) {
+        throw "Python 3.12 or newer is required to read serving profiles."
+    }
+    $PythonExe = $pythonCommand.Source
+}
 
 New-Item -ItemType Directory -Path $ProfileDir -Force |
     Out-Null
@@ -585,14 +594,37 @@ function Save-Config {
     Write-Host "Saved: $Path" -ForegroundColor DarkGray
 }
 
+function Read-ServingProfile {
+    param([string]$Path)
+
+    Push-Location $BasaltRoot
+    try {
+        $output = @(& $PythonExe -m serve.config_cli --config $Path 2>&1)
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
+
+    $text = $output -join [Environment]::NewLine
+    if ($exitCode -ne 0) {
+        throw $text.Trim()
+    }
+
+    return ConvertFrom-Json -InputObject $text -AsHashtable
+}
+
 function Select-Profile {
 
     $profiles = @(
         Get-ChildItem -LiteralPath $ProfileDir `
-            -Filter "*.json" -File |
+            -File |
             Where-Object {
-                $_.Name -eq "last.json" -or
-                $_.Name -like "*.profile.json"
+                $_.Extension -in @(".json", ".jsonc") -and (
+                    $_.Name -in @("last.json", "last.jsonc") -or
+                    $_.Name -like "*.profile.json" -or
+                    $_.Name -like "*.profile.jsonc"
+                )
             } |
             Sort-Object Name
     )
@@ -619,12 +651,7 @@ function Select-Profile {
 
     $path = $profiles[$selection - 1].FullName
 
-    $config = Get-Content -LiteralPath $path -Raw |
-        ConvertFrom-Json -AsHashtable
-
-    if ($config.version -ne 2) {
-        throw "Unsupported Basalt configuration version."
-    }
+    $config = Read-ServingProfile $path
 
     Write-Host "Loaded $path" -ForegroundColor Green
 
