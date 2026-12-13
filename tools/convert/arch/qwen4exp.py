@@ -104,16 +104,7 @@ class Qwen4Exp(Arch):
             del model.where[name]
 
         def trimmed(md):
-            out = {}
-            for key, v in md.items():
-                if key == "qwen4exp.nextn_predict_layers":
-                    continue
-                if key == "qwen4exp.block_count":
-                    v = n - k
-                elif key.startswith("qwen4exp.") and isinstance(v, list) and len(v) == n:
-                    v = v[:n - k]
-                out[key] = v
-            return out
+            return Qwen4Exp.trim_nextn_metadata(md, n, k)
         # the shards' own metadata, which the tensor table and the pack's gguf_kv are read from
         for g in getattr(model, "files", ()):
             new = trimmed(g.metadata)
@@ -122,6 +113,28 @@ class Qwen4Exp(Arch):
         print(f"note: blocks {', '.join(f'blk.{L}' for L in sorted(drop))} are the GGUF's next-n draft layer ({len(gone)} tensors): "
               f"left out; the pack has {n - k} layers and takes its drafter from --sections-from, if given", flush=True)
         return trimmed(kv)
+
+    @staticmethod
+    def trim_nextn_metadata(kv, block_count: int, draft_count: int):
+        """Return Qwen4 metadata for the main blocks after dropping the trailing next-n blocks.
+
+        The GGUF converter and the legacy Basalt-pack migrator share this rule: the prediction count is not a main-layer
+        field, the block count shrinks, and Qwen4 arrays with one entry per original block lose the trailing entries.
+        The caller validates that the removed block tensors really are the next-n draft block before using this helper.
+        """
+        if draft_count < 1 or block_count <= draft_count:
+            raise ValueError(f"cannot remove {draft_count} next-n blocks from qwen4exp.block_count {block_count}")
+        main_count = block_count - draft_count
+        out = {}
+        for key, value in kv.items():
+            if key == "qwen4exp.nextn_predict_layers":
+                continue
+            if key == "qwen4exp.block_count":
+                value = main_count
+            elif key.startswith("qwen4exp.") and isinstance(value, list) and len(value) == block_count:
+                value = value[:main_count]
+            out[key] = value
+        return out
 
     def license(self, kv):
         """The model's license, with its full text (the license requires it in every copy)."""
