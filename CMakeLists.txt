@@ -2814,6 +2814,12 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, CUDA0's tail
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
+  # The SM86 CPU-pool wait at aligned and partial 512-column CTA widths; runtime skips on other architectures.
+  add_executable(dec_moe_waitc_sm86_parity tests/models/qwen4exp/kernels/dec_moe_waitc_sm86_parity.cpp)
+  target_include_directories(dec_moe_waitc_sm86_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(dec_moe_waitc_sm86_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME dec_moe_waitc_sm86_parity COMMAND dec_moe_waitc_sm86_parity)
+  set_tests_properties(dec_moe_waitc_sm86_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
   # reference, GPU dequantizers against to_float.
