@@ -1,6 +1,10 @@
 # Ampere validation protocol
 
-Use upstream basalt-bench, parity tests and quality suite wherever possible. This is a protocol, not measured evidence. The reusable automation harness is a separate M0 deliverable.
+Use upstream basalt-bench, parity tests and quality suite wherever possible. This is a protocol, not measured evidence. The reusable automation harness is a separate M0 deliverable. Use this command to cap a soak run at 100 requests:
+
+    tools/serve_soak.py BASE soak --secs 1800 --requests 100 --out soak.jsonl
+
+It admits at most 100 requests during the admission window, then drains them. The final JSONL summary event separates completed, cancelled, failed, expected-rejection and timed-out requests. A 100-request count is a harness setting, not evidence that the hardware qualification ran.
 
 ## Record before each run
 

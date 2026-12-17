@@ -5,8 +5,8 @@ random OpenAI/Anthropic streaming traffic with cancels, near-limit and over-long
   serve_soak.py BASE_URL topics --secs 300 --streams 4
   serve_soak.py BASE_URL soak --secs 1800 --pgid PID --out soak.jsonl [--images]
 
-Both print a time series of the total tokens/s and the failures; `soak` also samples /slots, GPU memory and the
-resident memory of the server's process group, and flags requests that stop producing."""
+Both print a time series of total tokens/s and request outcomes; soak also samples /slots, GPU memory and the
+resident memory of the server's process group and flags streams that stop producing. Its optional --requests cap bounds admissions within --secs."""
 import argparse, base64, http.client, json, os, random, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, zlib
 
 TOPICS = {
@@ -80,6 +80,7 @@ class Req:
         self.err = None
         self.done = False
         self.cancelled = False
+        self.terminal = False
         self.expect = 200
 
 
@@ -112,7 +113,8 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
             if not line.startswith("data:"):
                 continue
             d = line[5:].strip()
-            if d == "[DONE]":
+            if d == "[DONE]" and req.kind == "openai":
+                req.terminal = True
                 break
             try:
                 j = json.loads(d)
@@ -129,6 +131,9 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
             else:
                 if j.get("type") == "error":
                     req.err = str(j)[:200]
+                if j.get("type") == "message_stop":
+                    req.terminal = True
+                    break
                 if j.get("type") == "content_block_delta":
                     dl = j.get("delta") or {}
                     piece = dl.get("text") or dl.get("thinking")
@@ -140,9 +145,15 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
                 if cancel_after and len(req.chunks) >= cancel_after:
                     req.cancelled = True
                     return
+        if req.status == 200 and not req.terminal and not req.err:
+            if stop is not None and stop.is_set():
+                req.cancelled = True
+            else:
+                req.err = "stream ended before its terminal marker"
         req.tokens = usage if usage is not None else len(req.chunks)
     except Exception as e:  # noqa: BLE001
-        req.err = f"{type(e).__name__}: {e}"
+        if not req.err:
+            req.err = f"{type(e).__name__}: {e}"
     finally:
         conn.close()
         req.done = True
@@ -202,6 +213,7 @@ def run_topics(a, join_timeout=120):
             for q in snap if not q.done or q.err or (not q.cancelled and q.status != 200) or (q.status not in (None, 200))]
     if hung_threads:
         print(f"hung worker threads: {hung_threads}")
+    print("request outcomes:", json.dumps(request_counts(snap), sort_keys=True))
     print("requests", len(snap), "errors", errs[:10])
     return 0 if not errs and not hung_threads else 1
 
@@ -243,21 +255,46 @@ def sample_system(pgid):
     return out
 
 
+def request_outcome(q, timed_out=False):
+    """Classify one request; expected context rejection and clean cancellation are separate outcomes."""
+    if timed_out or not q.done:
+        return "timed_out"
+    if q.cancelled and not q.err:
+        return "cancelled"
+    if q.expect != 200 and q.status == q.expect:
+        return "expected_rejection"
+    if q.err or q.status != q.expect or (q.status == 200 and not q.terminal):
+        return "failed"
+    return "completed"
+
+
+def request_counts(reqs, timed_out=None):
+    """Count outcomes without folding expected rejections or cancellations into failures."""
+    timed_out = timed_out or set()
+    counts = {"total": 0, "completed": 0, "cancelled": 0, "failed": 0,
+              "expected_rejection": 0, "timed_out": 0}
+    for q in reqs:
+        counts["total"] += 1
+        outcome = request_outcome(q, id(q) in timed_out)
+        counts[outcome] += 1
+    return counts
+
+
 def is_bad(q):
-    """A request that did not end as planned (an expected 400 is fine, a cleanly cancelled stream is fine)."""
-    if not q.done:
-        return True
-    if q.cancelled:
-        return bool(q.err)
-    return q.status != q.expect or (q.status == 200 and bool(q.err))
+    """A failed or unfinished request (expected rejection and clean cancellation are allowed)."""
+    return request_outcome(q) in ("failed", "timed_out")
 
 
 def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
     rnd = random.Random(a.seed)
+    max_requests = getattr(a, "requests", 0)
+    if max_requests < 0:
+        raise ValueError("--requests must be >= 0")
     allp = [p for v in TOPICS.values() for p in v]
     reqs, lock, stop = [], threading.Lock(), threading.Event()
     t0 = time.time()
     log = open(a.out, "w") if a.out else None
+    log_lock = threading.Lock()
     mon = None
     try:
         st, props = http_json(a.base, "/slots")
@@ -308,19 +345,23 @@ def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
                     live = [q for q in reqs if not q.done]
                     rec["in_flight"] = len(live)
                     rec["done"] = len(reqs) - len(live)
+                    rec["request_outcomes"] = request_counts(q for q in reqs if q.done)
                     rec["bad"] = sum(1 for q in reqs if q.done and is_bad(q))
                     now = time.time()
                     rec["stuck"] = [q.tag for q in live if now - q.last > a.stuck_s and q.chunks]
                     rec["tokens"] = sum(q.tokens for q in reqs)
                 if log:
-                    log.write(json.dumps(rec) + "\n")
-                    log.flush()
-                print(json.dumps(rec), flush=True)
+                    with log_lock:
+                        if not stop.is_set():
+                            log.write(json.dumps(rec) + "\n")
+                            log.flush()
+                if not stop.is_set():
+                    print(json.dumps(rec), flush=True)
                 stop.wait(a.sample_s)
         mon = threading.Thread(target=monitor, daemon=True)
         mon.start()
         nlong = [0, 0]
-        while time.time() - t0 < a.secs:
+        while time.time() - t0 < a.secs and (not max_requests or len(reqs) < max_requests):
             with lock:
                 live = sum(1 for q in reqs if not q.done)
             if rnd.random() < 0.02:
@@ -344,19 +385,26 @@ def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
             snap = list(reqs)
         timed_out = {id(q) for q in snap if not q.done}
         stop.set()
+        if mon is not None:
+            mon.join(5)
         if timed_out and post_stop_s > 0:
             time.sleep(post_stop_s)
         t1 = time.time()
         by = {}
         for q in snap:
-            state = "timeout" if (not q.done or id(q) in timed_out) else ("cancel" if q.cancelled else q.status)
-            key = (q.tag, state, bool(q.err))
+            key = (q.tag, request_outcome(q, id(q) in timed_out), bool(q.err))
             by[key] = by.get(key, 0) + 1
-        print("== requests by (kind, status, error):")
+        counts = request_counts(snap, timed_out)
+        print("request outcomes:", json.dumps(counts, sort_keys=True))
+        if log:
+            with log_lock:
+                log.write(json.dumps({"event": "summary", "request_outcomes": counts}) + "\n")
+                log.flush()
+        print("== requests by (kind, outcome, error):")
         for k, v in sorted(by.items(), key=str):
             print("  ", k, v)
-        bad = [(q.tag, q.kind, q.status, q.err or ("timeout" if not q.done or id(q) in timed_out else None))
-               for q in snap if not q.done or id(q) in timed_out or is_bad(q)]
+        bad = [(q.tag, q.kind, q.status, q.err or ("timeout" if id(q) in timed_out or not q.done else None))
+               for q in snap if request_outcome(q, id(q) in timed_out) in ("failed", "timed_out")]
         print("unexpected:", len(bad), bad[:10])
         ser = series(snap, t0, t1, 60)
         print("total tok/s per minute:", [round(x) for x in ser])
@@ -374,7 +422,18 @@ def run_soak(a, grace_s=300, post_stop_s=2, final_sleep_s=5):
         if mon is not None:
             mon.join(5)
         if log:
-            log.close()
+            with log_lock:
+                log.close()
+
+
+def nonnegative_int(value):
+    try:
+        n = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("must be an integer") from e
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return n
 
 
 def main():
@@ -386,7 +445,9 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=2000)
     ap.add_argument("--bin", type=int, default=30)
     ap.add_argument("--pgid", type=int, default=0, help="soak: process group of the server, for its resident memory")
-    ap.add_argument("--out", default="", help="soak: a jsonl of the samples")
+    ap.add_argument("--out", default="", help="soak: JSONL samples followed by a request-outcome summary")
+    ap.add_argument("--requests", type=nonnegative_int, default=0,
+                    help="soak: stop admitting after this many requests (0: admission is limited only by --secs)")
     ap.add_argument("--images", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--sample-s", type=int, default=15)

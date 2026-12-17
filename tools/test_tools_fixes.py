@@ -105,7 +105,7 @@ class TestCommunityCalibrate(unittest.TestCase):
 
 
 class TestServeSoak(unittest.TestCase):
-    def _start_server(self, hang_chat=False):
+    def _start_server(self, hang_chat=False, truncated=False, anthropic_done=False, upstream_error=False):
         unblock = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
@@ -145,11 +145,18 @@ class TestServeSoak(unittest.TestCase):
                         'data: {"usage":{"completion_tokens":1},"choices":[]}\n\n'
                         'data: [DONE]\n\n'
                     ).encode()
+                elif anthropic_done:
+                    payload = b"data: [DONE]\n\n"
+                elif upstream_error:
+                    payload = b'data: {"type":"error","error":{"type":"api_error","message":"upstream said no"}}\n\n'
                 else:
                     payload = (
                         'data: {"type":"content_block_delta","delta":{"text":"ok"}}\n\n'
                         'data: {"type":"message_delta","usage":{"output_tokens":1}}\n\n'
+                        'data: {"type":"message_stop"}\n\n'
                     ).encode()
+                if truncated:
+                    payload = payload.replace(b"data: [DONE]\n\n", b"").replace(b'data: {"type":"message_stop"}\n\n', b"")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(payload)))
@@ -170,6 +177,7 @@ class TestServeSoak(unittest.TestCase):
         q.done = True
         self.assertTrue(soak.is_bad(q))  # status None != 200 -> bad
         q.status = 200
+        q.terminal = True
         self.assertFalse(soak.is_bad(q))
         q.err = "stream error"
         self.assertTrue(soak.is_bad(q))
@@ -177,12 +185,77 @@ class TestServeSoak(unittest.TestCase):
         self.assertTrue(soak.is_bad(q))  # cancelled with error -> still bad
         q.err = None
         self.assertFalse(soak.is_bad(q))  # cleanly cancelled -> ok
+        truncated = soak.Req("openai", "truncated")
+        truncated.done, truncated.status = True, 200
+        self.assertEqual(soak.request_outcome(truncated), "failed")
         q400 = soak.Req("openai", "over")
         q400.expect = 400
         q400.status = 400
         q400.err = "too long"
         q400.done = True
         self.assertFalse(soak.is_bad(q400))
+        self.assertEqual(soak.request_outcome(q400), "expected_rejection")
+
+        cancelled = soak.Req("openai", "cancel")
+        cancelled.done, cancelled.status, cancelled.cancelled = True, 200, True
+        failed = soak.Req("openai", "failed")
+        failed.done, failed.status, failed.err = True, 200, "stream ended before its terminal marker"
+        completed = soak.Req("openai", "completed")
+        completed.done, completed.status, completed.terminal = True, 200, True
+        timed_out = soak.Req("openai", "timeout")
+        counts = soak.request_counts([completed, cancelled, failed, q400, timed_out])
+        self.assertEqual(counts, {"total": 5, "completed": 1, "cancelled": 1, "failed": 1,
+                                  "expected_rejection": 1, "timed_out": 1})
+
+    def test_stream_requires_protocol_terminal_marker(self):
+        srv, _, base = self._start_server(truncated=True)
+        try:
+            for kind in ("openai", "anthropic"):
+                q = soak.Req(kind, "truncated")
+                soak.stream(base, q, "test prompt", 8)
+                self.assertEqual(soak.request_outcome(q), "failed")
+                self.assertIn("terminal marker", q.err)
+        finally:
+            soak._SERVED.pop(base, None)
+            srv.shutdown()
+            srv.server_close()
+
+    def test_anthropic_requires_message_stop_not_openai_done(self):
+        srv_ok, _, base_ok = self._start_server()
+        try:
+            q_ok = soak.Req("anthropic", "complete")
+            soak.stream(base_ok, q_ok, "test prompt", 8)
+            self.assertEqual(soak.request_outcome(q_ok), "completed")
+            self.assertEqual(q_ok.tokens, 1)
+        finally:
+            soak._SERVED.pop(base_ok, None)
+            srv_ok.shutdown()
+            srv_ok.server_close()
+
+        srv_done, _, base_done = self._start_server(anthropic_done=True)
+        try:
+            q_done = soak.Req("anthropic", "wrong-terminal")
+            soak.stream(base_done, q_done, "test prompt", 8)
+            self.assertEqual(soak.request_outcome(q_done), "failed")
+            self.assertFalse(q_done.terminal)
+            self.assertIn("terminal marker", q_done.err)
+        finally:
+            soak._SERVED.pop(base_done, None)
+            srv_done.shutdown()
+            srv_done.server_close()
+
+    def test_stream_preserves_upstream_error_when_terminal_marker_is_missing(self):
+        srv, _, base = self._start_server(upstream_error=True)
+        try:
+            q = soak.Req("anthropic", "upstream-error")
+            soak.stream(base, q, "test prompt", 8)
+            self.assertEqual(soak.request_outcome(q), "failed")
+            self.assertIn("upstream said no", q.err)
+            self.assertNotIn("terminal marker", q.err)
+        finally:
+            soak._SERVED.pop(base, None)
+            srv.shutdown()
+            srv.server_close()
 
     def test_run_topics_returns_nonzero_on_hang_and_zero_on_ok(self):
         srv_ok, _, base_ok = self._start_server(hang_chat=False)
@@ -211,18 +284,62 @@ class TestServeSoak(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as d:
                 out_log = Path(d) / "soak.jsonl"
-                a = argparse.Namespace(base=base_hang, secs=0.25, pgid=0, out=str(out_log),
+                a = argparse.Namespace(base=base_hang, secs=0.25, pgid=0, out=str(out_log), requests=0,
                                        images=False, seed=1, sample_s=1, stuck_s=90)
                 with contextlib.redirect_stdout(io.StringIO()):
                     rc = soak.run_soak(a, grace_s=0.1, post_stop_s=0.05, final_sleep_s=0)
                 self.assertEqual(rc, 1)
                 self.assertTrue(out_log.is_file())
+                records = [json.loads(line) for line in out_log.read_text().splitlines()]
+                summary = records[-1]
+                self.assertEqual(summary["event"], "summary")
+                self.assertGreaterEqual(summary["request_outcomes"]["timed_out"], 1)
                 out_log.unlink()  # fails on Windows if log handle leaked
         finally:
             unblock.set()
             soak._SERVED.pop(base_hang, None)
             srv_hang.shutdown()
             srv_hang.server_close()
+
+    def test_run_soak_stops_after_request_cap(self):
+        srv, _, base = self._start_server()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                out_log = Path(d) / "soak.jsonl"
+                a = argparse.Namespace(base=base, secs=10, pgid=0, out=str(out_log), requests=2,
+                                       images=False, seed=1, sample_s=30, stuck_s=90)
+                class FixedRandom:
+                    def __init__(self, *args):
+                        pass
+
+                    def randint(self, low, high):
+                        return low
+
+                    def randrange(self, *args):
+                        return 0
+
+                    def random(self):
+                        return 0.5
+
+                    def choice(self, values):
+                        return values[0]
+
+                    def uniform(self, low, high):
+                        return low
+
+                with mock.patch.object(soak.random, "Random", FixedRandom):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc = soak.run_soak(a, grace_s=3, post_stop_s=0, final_sleep_s=0)
+                summary = json.loads(out_log.read_text().splitlines()[-1])
+                self.assertEqual(rc, 0)
+                self.assertEqual(summary["request_outcomes"], {
+                    "total": 2, "completed": 2, "cancelled": 0, "failed": 0,
+                    "expected_rejection": 0, "timed_out": 0,
+                })
+        finally:
+            soak._SERVED.pop(base, None)
+            srv.shutdown()
+            srv.server_close()
 
 
 class TestGreedyIdentity(unittest.TestCase):
