@@ -35,3 +35,31 @@ Like the first, with `"max-context": 65536`, `"kv": "q4_0"` and `"vram-reserve-m
 
 Several models: [models and the router](models.md). `"relaxed-drafting": 0.5` in an entry trades exactness under sampling for speed
 ([precision](../precision/qwen38-flash-next.md#relaxed-drafting)).
+
+## JSONC comments and trailing commas
+
+`basalt serve --config FILE` accepts ordinary JSON and this JSONC subset: `//` line comments, `/* ... */` block comments,
+and a trailing comma after the last item in an object or array. Strings still use JSON double quotes and escapes; comment
+markers and commas inside strings are kept as written. Single quotes, unquoted keys and other JSON5 syntax are not supported.
+
+```jsonc
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "./model.basalt",
+      // In peer mode the first GPU is primary.
+      "gpu": "0,1",
+      "gpu-mode": "peer",
+    },
+  ],
+  "engine": {
+    /* Leave enough RAM for the OS and other apps. */
+    "ram-reserve-mib": 12288,
+  },
+}
+```
+
+Use `.jsonc` as the extension for these files. The Windows wizard lists `*.profile.jsonc` files placed in its
+`.basalt-wizard` directory; select **Load** to review or edit one. Existing `.json` profiles remain supported, and files
+saved by the wizard remain strict JSON. Relative model paths resolve from the profile file's directory.
