@@ -38,6 +38,20 @@ $ids = (Get-Content .\data\bench\conv.ids -Raw).Trim()
 
 The community Qwen4 HC8 pack used for this test needed normalized metadata because it counted the separate draft block among the main blocks. Inkling 2 Mini inference on one 8 GiB card remains unverified.
 
+### Migrate an older 41-block HC8/MTP pack
+
+Some older Qwen4 packs declare 41 blocks even though their main dense and expert directories contain 40 layers and their MTP drafter is already in separate `mtp/` sections. Create a corrected copy with the offline migrator; it refuses an existing output or a source alias, checks the directory layout and section hashes, and leaves the source untouched.
+
+The supported layout must be unambiguous: the main `dense.index` and `experts.layout` list layers 0 through 39, `meta.tensors` contains trailing block-40 records with at least one explicit `blk.40.nextn.*` marker, and the separate MTP sections are complete. If `qwen4exp.nextn_predict_layers` is present it must equal 1. Any block-40 `dense.index` row must also be explicitly named `blk.40.nextn.*` and match a block-40 metadata record; generic trailing rows and block-40 records pointing outside the source `gguf` section are refused. The tool changes only `meta` and `dense.index`; it preserves every payload section byte-for-byte.
+
+```powershell
+python .\tools\convert\migrate_qwen4_legacy.py `
+    'path\to\legacy-qwen4-hc8-mtp.basalt' `
+    'path\to\legacy-qwen4-hc8-mtp-40-layer.basalt'
+```
+
+After the command reports `40 main layers; separate MTP sections preserved and verified`, set `$pack` in the HC8 smoke command below to the new output path and run that command from the checkout root. On the reference HC8/MTP pack, the four-token conversation fixture should produce token IDs `2 417 9009 7610`. The migration validates the container and its tensor directories; only this engine smoke confirms that the specific pack loads and generates on the selected build and GPU.
+
 ### Official NVFP4 pack
 
 This pack uses FP8 hyperconnections, so SM86 requires the experimental opt-in. The CLI needs `--spec 2` or higher for this pack. The command below selects the MTP drafter used for the reference smoke test. [Official Qwen4-35B-A3B NVFP4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/blob/main/Qwen4-35B-A3B-NVFP4.basalt)
