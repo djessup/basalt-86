@@ -516,7 +516,14 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const auto size_pool = [&](int c, uint64_t free_b) -> model::Result {
             const uint64_t kept = kept_on(c);
             const uint64_t least = pool_on(c);
-            if (free_b < kept + least) {
+            const uint64_t required = kept + least;
+            if (free_b < required) {
+                const uint64_t deficit = required - free_b;
+                const uint64_t deficit_mib = deficit / kMiB + (deficit % kMiB != 0);
+                const uint64_t effective_spare = c == 0 ? spare : kCardSpare;
+                const std::string reserve_label = c != 0 ? std::string("card spare")
+                    : spare_ != 0 ? std::string("configured reserve ") + std::to_string(spare_ >> 20) + " MiB"
+                                  : std::string("default reserve");
                 const uint64_t per = per_on(c);
                 const uint64_t room = free_b > kept ? free_b - kept : 0;
                 return {model::Status::Error, "inkling2: --max-context " + std::to_string(want) + " with " + std::to_string(n_sess) +
@@ -524,7 +531,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                                   " MiB on CUDA" + std::to_string(card_device(c)) + "; " + std::to_string(room >> 20) +
                                                   " MiB are left beside the weights and the slots' own buffers (about " +
                                                   std::to_string(per ? room / per : 0) + " positions" +
-                                                  (fp8_ || int8_ || nvfp4_ ? ")" : "; --kv fp8 halves a position's bytes)")};
+                                                  (fp8_ || int8_ || nvfp4_ ? ")" : "; --kv fp8 halves a position's bytes)") +
+                                                  "; actual CUDA free " + std::to_string(free_b >> 20) + " MiB; planned non-pool charges " +
+                                                  std::to_string(kept >> 20) + " MiB, including the " + reserve_label + " (effective " +
+                                                  std::to_string(effective_spare >> 20) + " MiB); total required " +
+                                                  std::to_string(required >> 20) + " MiB; short by " + std::to_string(deficit_mib) + " MiB"};
             }
             kv_pool_[c].pool.set_budget(free_b - kept);
             return {};
