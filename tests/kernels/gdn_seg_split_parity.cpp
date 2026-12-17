@@ -1,6 +1,6 @@
 // tests/kernels/gdn_seg_split_parity.cpp - dec_gdn_gates, then dec_gdn_rec_seg_split (split kernel per segment, then
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
-// segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, the
+// segment mixes up to the batch window's 16 rows in a full per-window-row table, with and without SegDst, both widths and both output gates, the
 // norm in place (a.o == a.y), and tree segments (a parent per row).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
 // Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
@@ -70,7 +70,7 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3;
     std::vector<float*> states;
     std::vector<int32_t*> parents;
-    std::vector<SegRow> first;
+    std::vector<SegRow> row_table((size_t) rows);
     for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
         states.push_back(up(randn(sf, 0.05f)));
         int32_t* par = nullptr;
@@ -79,9 +79,10 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
             for (int i = 0; i < seg[k]; ++i) p[i] = i == 0 ? -1 : (int32_t) (rng() % i);
             parents.push_back(par = up(p));
         }
-        first.push_back(SegRow{states.back(), (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, par});
+        for (int j = 0; j < seg[k]; ++j)
+            row_table[r0 + j] = SegRow{states.back(), (int32_t) r0, j, seg[k], seg[k], (int32_t) k, j, par};
     }
-    SegRow* d_rows = up(first);
+    SegRow* d_rows = up(row_table);
     DecRecArgs a;
     a.qkv = up(randn((size_t) rows * C, 1.f));
     a.conv_w = up(randn((size_t) C * 4, 0.5f));
@@ -117,20 +118,25 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     float* gates = (float*) zeros((size_t) 2 * rows * g.h_v * 4);
     for (int p = 0; p < 2; ++p) {
         if (!use_dst) continue;
+        dh[p].resize((size_t) rows);
+        size_t row0 = 0;
         for (size_t k = 0; k < seg.size(); ++k) {
             const size_t r = k * (2 * kDecMaxT / seg.size());
-            dh[p].push_back(SegDst{o[p].qkv + r * C, o[p].h + r * C, o[p].gate + r * g.h_v, o[p].beta + r * g.h_v});
+            const SegDst dst{o[p].qkv + r * C, o[p].h + r * C, o[p].gate + r * g.h_v, o[p].beta + r * g.h_v};
+            for (int j = 0; j < seg[k]; ++j) dh[p][row0 + j] = dst;
+            row0 += (size_t) seg[k];
         }
         dd[p] = up(dh[p]);
     }
     for (int p = 0; p < 2; ++p) {
         DecRecArgs b = a;
         b.h = o[p].h; b.gate = o[p].gate; b.beta = o[p].beta; b.y = o[p].y; b.y16 = o[p].y16; b.yq = o[p].yq;
-        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
+        b.o = o[p].o;
+        const DecRecWorkspace workspace{(size_t) rows * VD, gates, (size_t) 2 * rows * g.h_v};
+        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, rows, max_n, S0, dd[0], 0, 0, workspace);
         else {
-            b.o = o[p].o;
             dec_gdn_gates(b, rows, gates, S0);
-            dec_gdn_rec_seg_split(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[1], 0, 0, gates);
+            dec_gdn_rec_seg_split(b, d_rows, 0, rows, max_n, rows, S0, dd[1], 0, 0, gates);
         }
     }
     bool ok = cudaStreamSynchronize(S0) == cudaSuccess;

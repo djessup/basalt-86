@@ -20,6 +20,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
@@ -511,6 +512,15 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
+// The 5120-wide dense path permits 32 rows. Its split scratch is larger than the default per-block static shared-memory
+// limit, so keep the 32-row instantiation dynamic, as the Blackwell tree kernel does for the same geometry.
+template<int NJ>
+__global__ void __launch_bounds__(S) rec_split32_kernel(const DecRecArgs a, int T) {
+    extern __shared__ __align__(16) unsigned char dyn_smem[];
+    auto& sm = *reinterpret_cast<RecSmem<NJ, 32, true>*>(dyn_smem);
+    rec_block<32, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+}
+
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
 __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,
                                                size_t off_c, size_t off_hv) {
@@ -852,40 +862,17 @@ static void by_width(int n_embd, int max_t, L launch) {
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
 #else
-// Static device scratch buffers for cluster-free split fallback on sm_86/sm_89
-// (graph-capture safe: cudaGetSymbolAddress performs no allocation).
-constexpr size_t kSm86MaxO = 32ull * S * 64ull;
-constexpr size_t kSm86MaxG = 2ull * 32ull * 64ull;
-__device__ float g_sm86_o_scratch[kSm86MaxO];
-__device__ float g_sm86_g_scratch[kSm86MaxG];
-static float* sm86_o_ptr(size_t need) {
-    if (need > kSm86MaxO) {
-        basalt::log::error("basalt", "gdn_window: o scratch overflow (%zu > %zu)", need, kSm86MaxO);
+static void require_o_scratch(const char* op, DecRecArgs& a, size_t need, size_t have) {
+    if (!a.o) a.o = a.y;
+    if (!a.o || have < need) {
+        basalt::log::error("basalt", "%s: O scratch needs %zu floats, has %zu", op, need, have);
         std::exit(1);
     }
-    void* ptr = nullptr;
-    if (cudaGetSymbolAddress(&ptr, g_sm86_o_scratch) != cudaSuccess || !ptr) {
-        basalt::log::error("basalt", "gdn_window: cudaGetSymbolAddress(o) failed");
-        std::exit(1);
-    }
-    return static_cast<float*>(ptr);
-}
-static float* sm86_g_ptr(size_t need) {
-    if (need > kSm86MaxG) {
-        basalt::log::error("basalt", "gdn_window: gates scratch overflow (%zu > %zu)", need, kSm86MaxG);
-        std::exit(1);
-    }
-    void* ptr = nullptr;
-    if (cudaGetSymbolAddress(&ptr, g_sm86_g_scratch) != cudaSuccess || !ptr) {
-        basalt::log::error("basalt", "gdn_window: cudaGetSymbolAddress(g) failed");
-        std::exit(1);
-    }
-    return static_cast<float*>(ptr);
 }
 #endif
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 
-void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
+void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream, DecRecWorkspace workspace) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
@@ -893,6 +880,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         std::exit(1);
     }
 #if !DM_REC_NO_CLUSTERS
+    (void) workspace;
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > 16 && a.n_embd == 5120) {
@@ -910,20 +898,22 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
 #else
     DecRecArgs a2 = a;
-    if (!a2.o) a2.o = sm86_o_ptr((size_t) n_tok * S * mapped_heads(a));
+    const size_t o_need = (size_t) n_tok * S * (size_t) mapped_heads(a);
+    require_o_scratch("dec_gdn_rec", a2, o_need, workspace.o_floats);
     dec_gdn_rec_split(a2, n_tok, stream);
     dec_gdn_rec_norm(a2, n_tok, stream);
 #endif
 }
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
-                     const SegDst* dst, size_t off_c, size_t off_hv) {
+                     const SegDst* dst, size_t off_c, size_t off_hv, DecRecWorkspace workspace) {
     if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || !rows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
         a.h_v % a.h_k != 0 || a.nk != 0) {
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
 #if !DM_REC_NO_CLUSTERS
+    (void) workspace;
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
@@ -931,10 +921,16 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
 #else
     DecRecArgs a2 = a;
-    if (!a2.o) a2.o = sm86_o_ptr((size_t) n_rows * S * a.h_v);
-    float* gbuf = sm86_g_ptr((size_t) 2 * n_rows * a.h_v);
-    dec_gdn_gates(a2, n_rows, gbuf, stream);
-    dec_gdn_rec_seg_split(a2, rows, state_off, n_rows, max_n, n_rows, stream, dst, off_c, off_hv, gbuf);
+    const size_t o_need = (size_t) n_rows * S * (size_t) a.h_v;
+    const size_t gates_need = (size_t) 2 * n_rows * (size_t) a.h_v;
+    require_o_scratch("dec_gdn_rec_seg", a2, o_need, workspace.o_floats);
+    if (!workspace.gates_scratch || workspace.gates_scratch_floats < gates_need) {
+        basalt::log::error("basalt", "dec_gdn_rec_seg: gates scratch needs %zu floats, has %zu", gates_need,
+                           workspace.gates_scratch_floats);
+        std::exit(1);
+    }
+    dec_gdn_gates(a2, n_rows, workspace.gates_scratch, stream);
+    dec_gdn_rec_seg_split(a2, rows, state_off, n_rows, max_n, n_rows, stream, dst, off_c, off_hv, workspace.gates_scratch);
 #endif
 }
 
@@ -976,14 +972,36 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
-    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
+    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
+    if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
+        a.h_v % a.h_k != 0 || !a.o ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    if (n_tok > kDecMaxT) {
+        constexpr size_t smem = sizeof(RecSmem<20, 32, true>);
+        static std::atomic<bool> attr_set[64]{};
+        int device = -1;
+        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+            basalt::log::error("basalt", "dec_gdn_rec_split: unable to get current device for shared memory");
+            std::exit(1);
+        }
+        if (!attr_set[device].load(std::memory_order_acquire)) {
+            const cudaError_t attr = cudaFuncSetAttribute(rec_split32_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                          (int) smem);
+            if (attr != cudaSuccess) {
+                basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(attr));
+                std::exit(1);
+            }
+            attr_set[device].store(true, std::memory_order_release);
+        }
+        launch_pdl(rec_split32_kernel<20>, grid, block, smem, s, a, n_tok);
+    } else {
+        by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
 }

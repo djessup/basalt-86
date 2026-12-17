@@ -266,6 +266,7 @@ kernels::DecRecArgs gdn_args(Model& m, const Layer& L) {
     a.gamma = L.gamma;
     a.yq = b.x8;   // its q8_1 rows go unread
     a.y = b.y;
+    a.o = b.y;
     a.C = g.conv_channels();
     a.n_embd = H;
     a.h_k = g.gdn_k_heads;
@@ -325,7 +326,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
-    kernels::dec_gdn_rec(a, T, s);
+    kernels::dec_gdn_rec(a, T, s, kernels::DecRecWorkspace{(size_t) m.rows * g.value_width(), nullptr, 0});
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
