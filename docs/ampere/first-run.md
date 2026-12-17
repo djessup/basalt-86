@@ -36,7 +36,7 @@ $ids = (Get-Content .\data\bench\conv.ids -Raw).Trim()
 .\bin\basalt.exe --model $pack --tokens $ids --max-new 4 --max-context 512 --gpu 0 --spec 2 --prefill 64 --kv int8 --mmap-experts --vram-reserve-mib 1024 --ram-reserve-mib 4096 --expert-profile .\data\profiles\qwen4exp-40x256.prof
 ```
 
-The community Qwen4 HC8 pack used for this test needed normalized metadata because it counted the separate draft block among the main blocks. Inkling 2 Mini inference on one 8 GiB card remains unverified.
+The community Qwen4 HC8 pack used for this test needed normalized metadata because it counted the separate draft block among the main blocks.
 
 ### Migrate an older 41-block HC8/MTP pack
 
@@ -63,6 +63,10 @@ $ids = (Get-Content .\data\bench\conv.ids -Raw).Trim()
 ```
 
 The reference run on the RTX 3070 Ti produced `2 417 12 6330`. The row-scaled FP8 projection passed CPU-reference parity, and the official pack generated on Windows and WSL2.
+
+### Inkling 2 Mini
+
+Inkling 2 Mini is still unqualified on one 8 GiB card: the official MX8 pack's native Windows RTX 3070 Ti attempt needed a 154 MiB KV pool at max-context 1,024 and the final placement check found 0 MiB. It exited before reading model weights or producing token IDs; see the [issue-30 qualification record](execplans/issue-30-inkling2-qualification.md).
 
 ### Compare expert placement
 
