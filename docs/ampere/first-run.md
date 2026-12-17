@@ -101,6 +101,8 @@ docker run --pull never --rm --network none --gpus all `
 
 On the RTX 3070 Ti, the image identified compute capability 8.6 and emitted `2 417 9009 7610`. Both native candidate archives produced the same token IDs with this pack and fixture.
 
+The WSL2 mapped-alias refusal reproduction and pageable fallback evidence are in [issue-13 qualification](issue-13-wsl2-alias-refusal.md).
+
 ## Open gates
 
 - Long-context, concurrent request, and mixed-GPU inference.
