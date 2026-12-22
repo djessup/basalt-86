@@ -17,8 +17,9 @@ jobs:
   check:
     # A comment counts only on a pull request, and only from its author (a screenshot posted after the fact).
     if: >-
-      github.event_name == 'pull_request_target'
-      || (github.event.issue.pull_request && github.event.comment.user.login == github.event.issue.user.login)
+      vars.BASALT_REVIEW_APP_CLIENT_ID != ''
+      && (github.event_name == 'pull_request_target'
+          || (github.event.issue.pull_request && github.event.comment.user.login == github.event.issue.user.login))
     # At the job, so a skipped run (someone else's comment) does not cancel a check in progress.
     concurrency:
       group: ui-screenshot-${{ github.event.pull_request.number || github.event.issue.number }}
@@ -26,11 +27,27 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      pull-requests: write
+      pull-requests: read
+    env:
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number || github.event.issue.number }}
     steps:
+      # The comment trigger has no path filter. Check all pages before requesting write access.
+      - name: Check for UI changes
+        id: ui
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          matches=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+            --jq '.[] | select(.filename | startswith("serve/web/")) | 1')
+          if [[ -n "$matches" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       # Comments are posted as the GitHub App (basalt-code-review-bot), as review.yml does.
       - name: Bot token
         id: bot
+        if: steps.ui.outputs.changed == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.BASALT_REVIEW_APP_CLIENT_ID }}
@@ -38,11 +55,10 @@ jobs:
           permission-pull-requests: write
 
       - name: Screenshot check
+        if: steps.ui.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           BOT_LOGIN: ${{ steps.bot.outputs.app-slug && format('{0}[bot]', steps.bot.outputs.app-slug) || 'github-actions[bot]' }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
           python3 - << 'EOF'
           import json, os, re, subprocess
@@ -50,7 +66,6 @@ jobs:
           repo, pr = os.environ["REPO"], os.environ["PR"]
           bot_logins = {x for x in (os.environ.get("BOT_LOGIN"), "github-actions[bot]") if x}
           marker = "<!-- basalt-ui-screenshot -->"
-          ui = re.compile(r"^serve/web/")
           # A Markdown or HTML image, or a file GitHub hosts for an upload (images and videos both land there).
           shot = re.compile(r"!\[[^\]]*\]\([^)]+\)|<img\s|<video\s|github\.com/user-attachments/assets/|"
                             r"user-images\.githubusercontent\.com/|private-user-images\.githubusercontent\.com/", re.I)
@@ -61,11 +76,6 @@ jobs:
 
           info = api(f"repos/{repo}/pulls/{pr}")
           if info["state"] != "open":
-              raise SystemExit(0)
-          # The comment trigger has no path filter, so the files are checked here for both triggers.
-          pages = api("--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/files?per_page=100")
-          if not any(ui.search(f["filename"]) for page in pages for f in page):
-              print("no UI files changed")
               raise SystemExit(0)
           if "ui" not in {l["name"] for l in info.get("labels", [])}:
               api("-X", "POST", f"repos/{repo}/issues/{pr}/labels", "-f", "labels[]=ui")
