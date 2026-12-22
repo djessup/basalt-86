@@ -33,14 +33,16 @@ jobs:
       PR: ${{ github.event.pull_request.number || github.event.issue.number }}
     steps:
       # The comment trigger has no path filter. Check all pages before requesting write access.
-      - name: Check for UI changes
+      # Previously labelled PRs may require removal of an obsolete automated screenshot notice.
+      - name: Check for UI changes or existing UI label
         id: ui
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           matches=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
             --jq '.[] | select(.filename | startswith("serve/web/")) | 1')
-          if [[ -n "$matches" ]]; then
+          labelled=$(gh api "repos/$REPO/pulls/$PR" --jq '.labels[] | select(.name == "ui") | 1')
+          if [[ -n "$matches" || -n "$labelled" ]]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -66,6 +68,7 @@ jobs:
           repo, pr = os.environ["REPO"], os.environ["PR"]
           bot_logins = {x for x in (os.environ.get("BOT_LOGIN"), "github-actions[bot]") if x}
           marker = "<!-- basalt-ui-screenshot -->"
+          ui = re.compile(r"^serve/web/")
           # A Markdown or HTML image, or a file GitHub hosts for an upload (images and videos both land there).
           shot = re.compile(r"!\[[^\]]*\]\([^)]+\)|<img\s|<video\s|github\.com/user-attachments/assets/|"
                             r"user-images\.githubusercontent\.com/|private-user-images\.githubusercontent\.com/", re.I)
@@ -77,7 +80,14 @@ jobs:
           info = api(f"repos/{repo}/pulls/{pr}")
           if info["state"] != "open":
               raise SystemExit(0)
-          if "ui" not in {l["name"] for l in info.get("labels", [])}:
+          # The comment trigger has no path filter, so the files are checked here for both triggers.
+          pages = api("--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/files?per_page=100")
+          has_ui = any(ui.search(f["filename"]) for page in pages for f in page)
+          labelled = "ui" in {l["name"] for l in info.get("labels", [])}
+          if not has_ui and not labelled:
+              print("no UI files changed")
+              raise SystemExit(0)
+          if has_ui and not labelled:
               api("-X", "POST", f"repos/{repo}/issues/{pr}/labels", "-f", "labels[]=ui")
               print("labelled ui")
 
@@ -89,10 +99,12 @@ jobs:
           ours = [c for c in comments
                   if (c.get("user") or {}).get("login") in bot_logins and (c["body"] or "").startswith(marker)]
 
-          if has_shot:
+          # A previously labelled PR can lose all UI files. Clear our notice but keep the label,
+          # which a maintainer may have applied manually.
+          if not has_ui or has_shot:
               for c in ours:
                   api("-X", "DELETE", f"repos/{repo}/issues/comments/{c['id']}")
-              print("screenshot found")
+              print("screenshot found" if has_ui else "no UI files changed")
           elif not ours:
               api("-X", "POST", f"repos/{repo}/issues/{pr}/comments", "-f",
                   f"body={marker}\nThis pull request changes the UI. All UI changes require a screenshot: "

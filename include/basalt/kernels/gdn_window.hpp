@@ -6,7 +6,7 @@
 //
 // A window never writes the recurrent state, so a rejected draft never touches it and nothing is snapshotted.  Every
 // value is the one the per-stage kernels produce (the same operations on the same values in the same order), so a
-// token's outputs do not depend on T or its column.  Needs thread-block clusters.
+// token's outputs do not depend on T or its column.  Uses clusters or caller-owned split scratch.
 //
 // Geometry: state size 128; key and value heads, the block width (a multiple of 256 up to 5120) and the output
 // gate's activation (GdnGate) are the model's.  State layout [S rows][h_v][S cols] fp32, then the conv history
@@ -17,7 +17,10 @@
 
 namespace basalt::kernels {
 
-constexpr int kDecMaxT = 16;   // rows supported by the general and segmented GDN window kernels
+constexpr int kDecMaxT = 32;   // rows the general GDN window kernel supports
+constexpr int kRecBlockRows = 32;   // rows one recurrence block holds (rec_tree32_kernel); independent of the mixer split's shared rows
+constexpr int kGlueMaxT = 8;   // one fused glue tile's rows (hc_fused): the read's published counts are one tile
+constexpr int kSegMaxT = 16;   // the segmented and split kernels' rows: by_width dispatches at most this many
 constexpr int kDecBatchRows = 256;   // rows a batched GDN call (gates, segmented recurrence) takes in all
 
 /// The activation on z in the closing gated RMS norm: y = rms_norm(o) * gamma * act(z).
@@ -71,9 +74,9 @@ struct DecRecWorkspace {
 
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);
-/// The recurrence of tokens [0, n_tok) from the untouched state; one cluster of four blocks per value head (of the
-/// head map's value heads when a.nk > 0). The cluster-free path requires workspace.o_floats to declare enough capacity
-/// for `o` to hold n_tok * S * mapped_heads(a) floats; if `o` is null and `y` is present, `y` is used as that scratch.
+/// The recurrence of tokens [0, n_tok) from the untouched state; a four-block cluster handles one or two
+/// value heads (of the head map's value heads when a.nk > 0).
+/// SM86 uses caller-owned O scratch (o or y), sized for n_tok * S * mapped_heads(a).
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream, DecRecWorkspace workspace = {});
 
 /// A window of several sequences ("segments"): each segment is n consecutive rows with its own GDN state.  The table
@@ -98,7 +101,7 @@ struct SegDst {
 };
 /// dec_gdn_rec over a segmented window: each segment's tokens from its own state (the layer's at rows[].gdn +
 /// state_off), one launch for all n_rows window rows; a.state is unused.  max_n: the most rows a segment holds (at
-/// most kDecMaxT).  Every output is the segment's own dec_gdn_rec's, bitwise.  With `dst` (one entry per entry of
+/// most kSegMaxT).  Every output is the segment's own dec_gdn_rec's, bitwise.  With `dst` (one entry per entry of
 /// `rows`): `rows` lists the segments' first rows only, and each segment's qkv channels, h, gate and beta go to
 /// dst[k] + {off_c, off_c, off_hv, off_hv} instead of a.h / a.gate / a.beta at its window rows.
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
@@ -127,7 +130,7 @@ inline constexpr int dec_gdnf_mode() { return 3; }
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
 /// n_layers consecutive GDN layers' commits in one launch (layer l's state at state + l * state_stride, its conv
 /// history right after the S x h_v x S state; h / qkv at l * h_stride, gate / beta at l * gb_stride): the conv
-/// history and the state replayed over the first *n_keep rows (at most max_n: 8, or else kDecMaxT), from the rows
+/// history and the state replayed over the first *n_keep rows (at most max_n: 8, kSegMaxT, or kRecBlockRows), from the rows
 /// dec_gdn_rec stored.
 struct GdnCommitLayers {
     float* state = nullptr;

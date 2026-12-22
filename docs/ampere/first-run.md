@@ -16,7 +16,7 @@ For a manual Windows build, use an x64 Visual Studio Developer shell and explici
 
 ```powershell
 uv venv --python 3.12
-uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+uv sync --locked --inexact --group test
 cmake -S . -B build-sm86-first-run-msvc -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 "-DBASALT_MODELS=qwen4exp;inkling2" -DBUILD_TESTING=ON -DWERROR=OFF -DPython3_EXECUTABLE="$PWD/.venv/Scripts/python.exe"
 cmake --build build-sm86-first-run-msvc --parallel 6
 ctest --test-dir build-sm86-first-run-msvc -L cpu -LE avx512 --output-on-failure
