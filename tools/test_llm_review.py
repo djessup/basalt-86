@@ -157,6 +157,20 @@ class Client(unittest.TestCase):
         self.assertIn(".startswith(marker)", wf)
         self.assertNotIn('if marker in (c["body"]', wf)
 
+    def test_ui_screenshot_filters_before_requesting_bot_token(self):
+        wf = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ui-screenshot.yml").read_text(encoding="utf-8")
+        job, steps = wf.split("    steps:", 1)
+        self.assertIn("vars.BASALT_REVIEW_APP_CLIENT_ID != ''", job)
+        self.assertIn("github.event.comment.user.login == github.event.issue.user.login", job)
+        before_token, after_token = steps.split("uses: actions/create-github-app-token@", 1)
+        self.assertIn("--paginate", before_token)
+        self.assertIn('startswith("serve/web/")', before_token)
+        self.assertIn("if: steps.ui.outputs.changed == 'true'", before_token)
+        self.assertIn("if: steps.ui.outputs.changed == 'true'", after_token)
+        self.assertIn('select(.name == "ui")', before_token)
+        self.assertIn('|| -n "$labelled"', before_token)
+        self.assertIn("if not has_ui or has_shot:", after_token)
+
     def test_http_base_must_be_https(self):
         with self.assertRaises(llm.LLMError):
             llm.config_from_env({"LLM_API_KEY": "k", "LLM_BASE_URL": "http://example.com/v1", "CODE_REVIEW_MODEL": "m"})
