@@ -237,11 +237,12 @@ class SlotRows(Slots):
     def test_an_idle_slot_keeps_the_last_requests_context_and_drafts(self):
         self.Engine = Drafting
         self.start({"go": "word " * 20}, delay=0.03)
-        ts, res = self.run_all([lambda: self.chat("go a")])
+        ts, res = self.run_all([lambda: self.chat("go a", reasoning_budget_tokens=25)])
         slot = self.busy_rows(1, "one slot busy")[0]["id"]
         ts[0].join(10)
         kept = self.get("/slots")[slot]
-        self.assertEqual((kept["state"], kept["drafts_offered"], kept["drafts_accepted"]), ("idle", 40, 30))
+        # The thinking pass and the continuation each return a fresh DONE with 40 offered and 30 accepted.
+        self.assertEqual((kept["state"], kept["drafts_offered"], kept["drafts_accepted"]), ("idle", 80, 60))
         self.assertGreater(kept["ctx_used"], 20)
         self.assertEqual(self.get("/slots")[(slot + 1) % 3]["drafts_offered"], None)
 
@@ -314,6 +315,26 @@ class Admission(unittest.TestCase):
         self.assertTrue(q.may_go(a))
         q.leave(a)
         self.assertTrue(q.may_go(b))
+
+    def test_only_eligible_waiters_hold_the_line(self):
+        q = AdmissionQueue()
+        pinned = q.join("A")
+        ordinary = q.join()
+        same_session = q.join("A")
+        other_session = q.join("B")
+        busy = {"A"}
+
+        self.assertFalse(q.may_go(pinned, busy))
+        self.assertTrue(q.may_go(ordinary, busy))
+        self.assertFalse(q.may_go(other_session, busy), "the oldest eligible request still goes first")
+        q.leave(ordinary)
+        self.assertTrue(q.may_go(other_session, busy))
+        self.assertEqual(len(q), 3, "blocked requests stay in the line")
+        self.assertTrue(q.may_go(pinned, set()), "the freed pin retains its original position")
+        self.assertFalse(q.may_go(same_session, set()))
+        self.assertFalse(q.may_go(other_session, set()))
+        q.leave(pinned)
+        self.assertTrue(q.may_go(same_session, set()))
 
     def test_no_overtaking(self):
         q = AdmissionQueue()

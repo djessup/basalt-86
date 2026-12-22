@@ -144,6 +144,30 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
     if (!make_table(path, kRows, rb)) { std::fprintf(stderr, "cannot write %s\n", path.string().c_str()); return 2; }
     std::mt19937_64 rng(7);
 
+    // One set. Touch the oldest row, then insert a ninth. Round-robin would evict the row we touched.
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(!rd.open(path.string(), kHeader, kRows, 16, UINT64_MAX, err, rb), "oversized cache accepted");
+        CHECK(rd.open(path.string(), kHeader, kRows, 16, 8, err, rb), "open: %s", err.c_str());
+        auto read = [&](uint32_t row, bool hit) {
+            const auto before = rd.snapshot().cache_hits;
+            std::vector<uint8_t> out(rb);
+            auto ticket = rd.issue(&row, 1, out.data());
+            CHECK(rd.collect(ticket, err), "collect: %s", err.c_str());
+            rows_match({row}, out.data(), rb, "LRU");
+            CHECK(rd.snapshot().cache_hits == before + hit, "unexpected cache status for row %u", row);
+        };
+        for (uint32_t i = 0; i < 8; ++i) read(i, false);
+        read(0, true);
+        read(8, false);
+        read(0, true);
+        read(1, false);
+        CHECK(rd.cache_size() == 8, "eviction changed occupancy");
+        rd.close();
+        CHECK(rd.cache_size() == 0 && rd.cache_capacity() == 0, "close retained cache entries");
+    }
+
     // A window as one request, as one request per token and one per row: the same bytes.
     for (uint64_t cache : {0ull, 1ull << 14}) {
         ng::PleReader rd;
@@ -158,7 +182,7 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             for (size_t t = 0; t < T; ++t) tt.push_back(rd.issue(rows.data() + t * kHeads, kHeads, per_token.data() + t * kHeads * rb));
             for (size_t i = 0; i < rows.size(); ++i) tr.push_back(rd.issue(&rows[i], 1, per_row.data() + i * rb));
             std::atomic<uint64_t> completed{0};
-            CHECK(rd.collect(tw, err, &completed), "whole: %s", err.c_str());
+            CHECK(rd.collect(tw, err, false, &completed), "whole: %s", err.c_str());
             if (cache == 0) {
                 const uint64_t alignment = basalt::platform::DirectFile::alignment();
                 std::set<uint64_t> pages;
@@ -182,7 +206,7 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             std::vector<uint8_t> out(rb);
             CHECK(rd.collect(rd.issue(&row, 1, out.data()), err), "prime a row: %s", err.c_str());
             std::atomic<uint64_t> completed{0};
-            CHECK(rd.collect(rd.issue(&row, 1, out.data()), err, &completed), "collect cached row: %s", err.c_str());
+            CHECK(rd.collect(rd.issue(&row, 1, out.data()), err, false, &completed), "collect cached row: %s", err.c_str());
             CHECK(completed.load() == 0, "a cached row reported direct read completions");
         }
     }
