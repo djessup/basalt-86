@@ -6,17 +6,23 @@
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <new>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+
+#include "sectors/planes.hpp"
 
 namespace basalt::kernels::cpu {
 
@@ -41,10 +47,10 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity) {
     int n = worker_cores;
     if (hybrid && affinity != PoolAffinity::All) {
-        // The P-cores but the host's.  The auto affinity adds half the E-cores: they run the expert kernels slower, but a
+        // The P-cores but the host's.  The auto affinity adds every E-core: they run the expert kernels slower, but a
         // layer's CPU share is split into many small tasks, so each one still shortens it.
         n = std::max(1, p_cores - 1);
-        if (affinity == PoolAffinity::Auto) n += e_cores / 2;
+        if (affinity == PoolAffinity::Auto) n = std::min(n + e_cores, worker_cores);   // never past the free cores
     }
     // A CPU quota throttles the whole group once spent: the workers and the host thread together must fit it.
     if (cpu_quota > 0) {
@@ -54,13 +60,22 @@ int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, d
     return std::max(1, n);
 }
 
-int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
-    if (given > 0) return given;
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota) {
+    const int low = auto_pool_workers(worker_cores, p_cores, e_cores / 2, hybrid, cpu_quota, PoolAffinity::Auto);
+    return low < auto_pool_workers(worker_cores, p_cores, e_cores, hybrid, cpu_quota, PoolAffinity::Auto) ? low : 0;
+}
+
+PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
+    if (given > 0) return {given};
     const CpuTopology topo = detect_cpu_topology(true);
     const PoolAffinity pick = !affinity_given || affinity == PoolAffinity::Auto ? PoolAffinity::Auto
                               : affinity == PoolAffinity::PCores               ? PoolAffinity::PCores
                                                                                : PoolAffinity::All;
-    return auto_pool_workers((int) topo.worker_cores.size(), topo.p_cores, topo.e_cores, topo.is_hybrid, cgroup_cpu_quota(), pick);
+    const int cores = (int) topo.worker_cores.size();
+    const double quota = cgroup_cpu_quota();
+    const int n = auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, pick);
+    if (affinity_given) return {n};
+    return {n, auto_pool_low_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota)};
 }
 
 namespace {
@@ -101,7 +116,8 @@ void ExpertPool::diag(std::FILE* f) const {
     const uint64_t h = head_.load();
     std::fprintf(f, "  expert pool: epoch %u, batch epoch %u: %u of %u jobs claimed, %u done; %u of %d workers parked, "
                     "%u sleeping; mode %d\n", epoch_.load(), (uint32_t) (h >> 32), (uint32_t) h & 0xffffu,
-                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(), mode_);
+                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(),
+                 mode_.load(std::memory_order_relaxed));
     std::fprintf(f, "  expert pool active workers: %d\n", active_.load());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
@@ -145,6 +161,23 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
         if (pinned < n_) basalt::log::warn("basalt", "expert pool: pinned %d of %d workers, OS schedules the rest", pinned, n_);
         else basalt::log::info("basalt", "expert pool: pinned %d workers", pinned);
     }
+    if (!pin && !topo_.is_hybrid && n_ > 1) {
+        std::vector<int> allowed = topo_.worker_cores;
+        if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
+        const int hcpu = basalt::platform::current_cpu();
+        const auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core,
+                                                basalt::platform::cpu_l3_groups(), allowed);
+        for (size_t i = 0; i < plan.size(); ++i)
+            (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
+    }
+}
+
+ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, affinity) {
+    if (n.low >= 1 && n.low < n_) {
+        tune_low_ = n.low;
+        basalt::log::info("basalt", "expert pool: comparing %d and %d workers over %d warm-up and %d measured "
+                          "CPU decode batches", tune_low_, n_, kTuneRuns, kTuneRuns * kTuneBlocks);
+    }
 }
 
 ExpertPool::~ExpertPool() {
@@ -152,9 +185,15 @@ ExpertPool::~ExpertPool() {
     g_diag_pool.compare_exchange_strong(self, nullptr);
     idle_stop();
     stop_.store(true, std::memory_order_release);
+    // wake the workers above the active count (they wait for a change of it, not of the epoch)
+    active_.store(n_, std::memory_order_release);
+    active_.notify_all();
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
     for (auto& t : threads_) t.join();
+    if (tune_low_ > 0)
+        basalt::log::info("basalt", "expert pool: comparison unfinished at shutdown (%d of %d CPU decode batches)",
+                          tune_run_, kTuneRuns * (1 + kTuneBlocks));
 }
 
 void ExpertPool::publish() {
@@ -214,8 +253,17 @@ void ExpertPool::worker(int id) {
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
         seen = epoch_.load(std::memory_order_acquire);
-        // An inactive worker stays counted as parked and claims nothing; it just waits for the next epoch.
-        if (id >= active_.load(std::memory_order_acquire)) continue;
+        // An inactive worker stays counted as parked and claims nothing.  It blocks until the active count reaches it:
+        // spinning through every epoch would take power and cores from the active ones, and sleeping on `sleep_cv_`
+        // would have every publish notify it.  Back in the park it joins the batches from the next epoch on.
+        if (id >= active_.load(std::memory_order_acquire)) {
+            for (int a; id >= (a = active_.load(std::memory_order_acquire)) && !stop_.load(std::memory_order_acquire);)
+                active_.wait(a, std::memory_order_acquire);
+            // Back to the park for the NEXT published epoch: with `seen` left at the epoch this worker went inactive
+            // in, the park would pass at once and drain a batch already done while the host writes the next one.
+            seen = epoch_.load(std::memory_order_acquire);
+            continue;
+        }
         parked_.fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
 
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more, with no
@@ -263,8 +311,9 @@ void ExpertPool::wait_parked(const char* what) {
     hstate_.store(kWaitParked, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     StallClock clock;
+    YieldSpin spin(kYieldEvery);
     while (parked_.load(std::memory_order_acquire) != (uint32_t) n_) {
-        basalt::platform::cpu_relax();
+        spin();
         if (clock.expired(parked_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
                                  "so the server can start it again",
@@ -278,10 +327,11 @@ void ExpertPool::wait_done(int n) {
     hstate_.store(kWaitDone, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     StallClock clock;
+    YieldSpin spin(kYieldEvery);
     for (;;) {
         const uint32_t d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
-        basalt::platform::cpu_relax();
+        spin();
         if (clock.expired(d)) {                                       // progress restarts the clock
             basalt::log::error("basalt", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again",
@@ -293,8 +343,9 @@ void ExpertPool::wait_done(int n) {
 
 void ExpertPool::wait_ready(int e) {
     StallClock clock;
+    YieldSpin spin(kYieldEvery);
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-        basalt::platform::cpu_relax();
+        spin();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the batch did not finish "
                                  "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
@@ -313,89 +364,6 @@ int ExpertPool::claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t
         if (i >= n || i >= limit) return -1;
         if (head.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire)) return (int) i;
     }
-}
-
-bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
-    const int G = (int) groups.size();
-    if (G < 2 || G > kMaxGroups || n_ < G) return false;
-    int max_cpu = 0;
-    for (const auto& g : groups) {
-        if (g.empty()) return false;
-        for (int c : g) max_cpu = (std::max)(max_cpu, c);
-    }
-    std::vector<int> cg((size_t) max_cpu + 1, -1);
-    for (int g = 0; g < G; ++g)
-        for (int c : groups[(size_t) g]) cg[(size_t) c] = g;
-    idle_stop();
-    wait_parked("before pinning the workers to their groups");
-    std::vector<int> wg((size_t) n_);
-    for (int i = 0; i < n_; ++i) {
-        wg[(size_t) i] = i % G;
-        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], groups[(size_t) (i % G)])) {
-            basalt::log::warn("basalt", "expert pool: cannot pin worker %d to its L3 group", i);
-            return false;
-        }
-    }
-    cpu_group_ = std::move(cg);
-    worker_group_ = std::move(wg);
-    n_groups_ = G;
-    return true;
-}
-
-int ExpertPool::group_here() const {
-    const int c = basalt::platform::current_cpu();
-    return c >= 0 && c < (int) cpu_group_.size() && cpu_group_[(size_t) c] >= 0 ? cpu_group_[(size_t) c] : 0;
-}
-
-void ExpertPool::warm_clear() {
-    idle_stop();
-    for (int g = 0; g < n_groups_; ++g) {
-        warm_[g].clear();
-        warm_next_[g].store(0, std::memory_order_relaxed);
-    }
-}
-
-void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
-    constexpr uint64_t kChunk = 64u << 10;   // a worker's claim
-    const auto add = [&](int g, const uint8_t* p, uint64_t n) {
-        for (uint64_t o = 0; o < n; o += kChunk) warm_[g].push_back({p + o, (uint32_t) (std::min)(kChunk, n - o)});
-    };
-    for (int g = 0; g < n_groups_; ++g) {
-        int flo = 0, fhi = 0, dlo = 0, dhi = 0;
-        group_rows(g, n_groups_, (int) f.n_ff, flo, fhi);
-        group_rows(g, n_groups_, (int) f.n_embd, dlo, dhi);
-        add(g, blob + (size_t) flo * f.gu_row, (uint64_t) (fhi - flo) * f.gu_row);
-        add(g, blob + f.up_off + (size_t) flo * f.up_row, (uint64_t) (fhi - flo) * f.up_row);
-        add(g, blob + f.down_off + (size_t) dlo * f.d_row, (uint64_t) (dhi - dlo) * f.d_row);
-    }
-}
-
-void ExpertPool::warm_start() {
-    if (n_groups_ > 0) idle_start(&ExpertPool::warm_work, this);
-}
-
-// A parked worker's warm work: its group's spans, a claim at a time, one load a cache line, until they run out or the
-// pool stops the work (checked every 4 KiB).
-void ExpertPool::warm_work(void* ctx, int, int, const std::atomic<bool>& stop) {
-    ExpertPool& pool = *(ExpertPool*) ctx;
-    const int g = pool.group_here();
-    const std::vector<WarmSpan>& sp = pool.warm_[g];
-    uint64_t acc = 0;
-    for (;;) {
-        const int i = pool.warm_next_[g].fetch_add(1, std::memory_order_relaxed);
-        if (i >= (int) sp.size()) break;
-        const uint8_t* p = sp[(size_t) i].p;
-        const uint32_t n = sp[(size_t) i].n;
-        for (uint32_t o = 0; o < n; o += 4096) {
-            if (stop.load(std::memory_order_relaxed)) {
-                pool.warm_sink_.fetch_add(acc, std::memory_order_relaxed);
-                return;
-            }
-            const uint32_t end = (std::min)(n, o + 4096);
-            for (uint32_t q = o; q < end; q += 64) acc += *(const volatile uint64_t*) (p + q);
-        }
-    }
-    pool.warm_sink_.fetch_add(acc, std::memory_order_relaxed);
 }
 
 int ExpertPool::part_row_tail(int part, int parts, int rows, int tail) {
@@ -438,8 +406,9 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int k = i - n * pg, e = k / pd, part = k % pd;
     int lo = 0, hi = 0;
     group_rows(g, G, (int) nfmt_->n_embd, lo, hi);
-    const int r0 = lo + part_row_tail(part, pd, hi - lo, group_tail_);
-    const int r1 = lo + part_row_tail(part + 1, pd, hi - lo, group_tail_);
+    const int gran = nfmt_->down_sectors ? fused_d_gran_ : 1;
+    const int r0 = lo + gran * part_row_tail(part, pd, (hi - lo) / gran, group_tail_);
+    const int r1 = lo + gran * part_row_tail(part + 1, pd, (hi - lo) / gran, group_tail_);
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0)
         help_until_ready(e, epoch, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row, (size_t) (r1 - r0) * jf.d_row);
@@ -448,6 +417,7 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
 
 void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes) {
     StallClock clock;
+    YieldSpin spin(kYieldEvery);
     const uint32_t gu_tasks = (uint32_t) (fused_n_ * group_gu_parts_);
     bool loaded = false;
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
@@ -463,7 +433,7 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
             loaded = true;
             continue;
         }
-        basalt::platform::cpu_relax();
+        spin();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the grouped batch did "
                                  "not finish (%u of %d tasks done) - stopping the engine so the server can start it again",
@@ -474,7 +444,10 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
 }
 
 void ExpertPool::drain(int id, uint32_t epoch) {
-    if (mode_ == 9) {
+    // A late worker can see a newer mode, but its old epoch cannot claim a new job.
+    // Acquire the group map too, since drain_groups reads it before the first claim.
+    const int mode = mode_.load(std::memory_order_acquire);
+    if (mode == 9) {
         drain_groups(id, epoch);
         return;
     }
@@ -484,7 +457,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_ == 7) {
+        if (mode == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
@@ -506,8 +479,9 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
                 const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
                 if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-                    prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
-                                         (size_t) (r1 - r0) * jf.d_row);
+                    if (!jf.sparse_down)
+                        prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
+                                             (size_t) (r1 - r0) * jf.d_row);
                     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
                 }
                 native_down_range(e, r0, r1);
@@ -542,7 +516,7 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
     uint64_t acc = 0;
     for (size_t o = 0; o < bytes; o += 64) {
-        acc += *(const volatile uint64_t*) ((const char*) p + o);
+        acc += *(const volatile uint8_t*) (p + o);
         if ((o & 4095) == 4032 && fused_[(size_t) e].ready.load(std::memory_order_relaxed) != 0) break;
     }
     warm_sink_.fetch_add(acc, std::memory_order_relaxed);
@@ -563,7 +537,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
         const int nbk = (int) (jf.n_embd / 64);
         q2_rows_any(j.blob, jf.gu_row, nbk, j.act, j.nt, gp, r0, r1);
         q2_rows_any(j.blob + jf.up_off, jf.gu_row, nbk, j.act, j.nt, up, r0, r1);
-        const SwiGlu glu{jf.swiglu_limit, jf.gate_softcap, jf.up_softcap};
+        const SwiGlu glu{jf.swiglu_limit, jf.gate_softcap, jf.up_softcap, jf.gelu};
         for (int t = 0; t < j.nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = swiglu(glu, gbuf[t][r], ubuf[t][r]);
@@ -611,6 +585,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
         }
         int help_e = e + 1;
         for (int t = 0; t < j.nt; ++t) {
+            YieldSpin spin(kYieldEvery);
             while (eb.g_state[t].load(std::memory_order_acquire) != 2 ||
                    eb.u_state[t].load(std::memory_order_acquire) != 2) {
                 bool helped = false;
@@ -620,7 +595,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
                         helped = prep_one(help_e, false, ht) || prep_one(help_e, true, ht);
                     if (!helped) ++help_e;
                 }
-                if (!helped) basalt::platform::cpu_relax();
+                if (!helped) spin();
             }
         }
         if (stq_pair_supported(jf.gu_type))
@@ -637,6 +612,14 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+    if (jf.sparse_down) {   // the FP32 h straight from the up step, skipping its zero columns
+        const float* ff[MAXT];
+        for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+        static const bool avx512 = cpu_avx512_ok();
+        if (avx512) mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        else mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        return;
+    }
     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
@@ -656,12 +639,23 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+    if constexpr (platform::kX86) {
+        if (jf.down_sectors && nfmt_->down_sectors && sector_plans_) {
+            for (int t = 0; t < j.nt; ++t) {
+                const auto& p = sector_plans_[e * MAXT + t];
+                if (p.valid) sectors::apply(j.blob + jf.down_off, p, j.out[t], r0, r1);
+                else native_down_rows(jf, j.blob, hq + t, 1, j.out + t, r0, r1);
+            }
+            return;
+        }
+    }
     native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
 }
 
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+    if (jf.sparse_down) return;   // the sparse down rows read FP32 h directly
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
         const Exl3Isa isa = exl3_isa();
         float* gp[MAXT];
@@ -685,6 +679,11 @@ void ExpertPool::native_quantize(int e) {
     for (int t = 0; t < mjobs_[e].nt; ++t)
         if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
         else native_quant_h(jf, sb.ff[t], sb.hq[t]);
+    // This worker owns the quantized activation until the ready store.
+    if constexpr (platform::kX86) {
+        if (jf.down_sectors && nfmt_->down_sectors && sector_plans_)
+            for (int t = 0; t < mjobs_[e].nt; ++t) sectors::prepare(sb.hq[t], sector_plans_[e * MAXT + t]);
+    }
 }
 
 int ExpertPool::set_active_workers(int k) {
@@ -692,31 +691,76 @@ int ExpertPool::set_active_workers(int k) {
     // Between batches only: with a shared pool a batch may be in flight on the OTHER card's driver, and the workers
     // park at its end - the gate is the wait for that, so the count changes with everyone parked.
     batch_gate_.acquire();
-    idle_stop();
-    wait_parked("before changing the active workers");
-    active_.store(k, std::memory_order_release);
+    set_active_locked(k);
     batch_gate_.release();
     return k;
 }
 
-void ExpertPool::idle_start(IdleFn fn, void* ctx) {
+void ExpertPool::set_active_locked(int k) {
+    idle_stop();
+    wait_parked("before changing the active workers");
+    active_.store(k, std::memory_order_release);
+    active_.notify_all();
+}
+
+int ExpertPool::tune_count(int run, int low, int high) {
+    const int b = run / kTuneRuns - 1;   // -1: the warm-up block
+    if (b < 0) return high;
+    if (b >= kTuneBlocks) return 0;
+    return ((b + 1) >> 1) & 1 ? high : low;   // low, high, high, low, low, ...
+}
+
+int ExpertPool::tune_pick(int low, int high, double low_time, double high_time) {
+    return low_time <= high_time * (1.0 + kTuneMargin) ? low : high;
+}
+
+void ExpertPool::tune_step(double ms, double bytes) {
+    const int k = tune_count(tune_run_, tune_low_, n_);
+    if (tune_run_ >= kTuneRuns) {
+        tune_ms_[k == n_] += ms;
+        tune_bytes_[k == n_] += bytes;
+    }
+    const int next = tune_count(++tune_run_, tune_low_, n_);
+    if (next == 0) {
+        const double t_low = tune_ms_[0] / tune_bytes_[0], t_high = tune_ms_[1] / tune_bytes_[1];
+        const int pick = tune_pick(tune_low_, n_, t_low, t_high);
+        basalt::log::info("basalt", "expert pool: %d active workers (measured %d: %.3f ms/GB, %d: %.3f ms/GB)", pick,
+                          tune_low_, t_low * 1e9, n_, t_high * 1e9);
+        tune_low_ = 0;
+        if (pick != k) set_active_locked(pick);
+    } else if (next != k) {
+        set_active_locked(next);
+    }
+}
+
+void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     if (n_ == 1 || fn == nullptr) return;
-    // The gate, because `mode_` is plain and a worker reads it after claiming: a native batch's producer holds the
-    // gate until its last job is done, so with the gate taken here the `mode_ = 7` write below can never race a
-    // worker's successful claim of a NATIVE index (which would then be dispatched through idle_fn_ as a worker
-    // index).  The previous batch's claims are dead when the gate is taken - its finish waited `done == n` before
-    // releasing - and `idle_stop` below kills a live idle batch the same way before the write.
+    // A native batch holds the gate until its last job completes. Drain a previous idle
+    // batch too, before switching to the new callback and publishing the epoch.
     batch_gate_.acquire();
     idle_stop();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
-    mode_ = 7;
-    const int act = active_.load(std::memory_order_relaxed);
-    njobs_ = act;
-    begin_batch(act);   // the host does not drain it
+    mode_.store(7, std::memory_order_relaxed);
+    njobs_ = jobs > 0 ? jobs : active_.load(std::memory_order_relaxed);
+    begin_batch(njobs_);   // the host does not drain it
     idle_live_ = true;
     batch_gate_.release();
+}
+
+bool ExpertPool::idle_finish(const void* ctx) {
+    // A driver changing the batch first drains the claimed jobs under this gate.
+    batch_gate_.acquire();
+    const bool ours = idle_live_ && idle_ctx_ == ctx;
+    if (ours) {
+        wait_done(njobs_);
+        idle_stop();
+        hstate_.store(kIdle, std::memory_order_relaxed);
+        hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+    }
+    batch_gate_.release();
+    return ours;
 }
 
 void ExpertPool::idle_stop() {
@@ -735,12 +779,12 @@ void ExpertPool::idle_stop() {
     }
     wait_done((int) claimed);
     idle_live_ = false;
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
     idle_stop();
-    mode_ = mode;
+    mode_.store(mode, std::memory_order_relaxed);
     njobs_ = n_tasks;
     const uint32_t e = begin_batch(n_tasks);
     drain(-1, e);
@@ -752,6 +796,11 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
 int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
     mjobs_ = jobs;
     nfmt_ = &f;
+    if (f.down_sectors && !sector_plans_tried_ && cpu_avx512_ok()) {
+        sector_plans_tried_ = true;
+        // If memory is tight, native_down_rows can still read the resident layout directly.
+        sector_plans_.reset(new (std::nothrow) sectors::Plan[kMaxSplitMulti * MAXT]);
+    }
     bool any_exl3 = exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type) ||
                     exl3_supported(f.d_type) || stq_pair_supported(f.d_type);
     bool any_stq = stq_pair_supported(f.gu_type) || stq_pair_supported(f.d_type);
@@ -775,6 +824,16 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
     fused_gu_gran_ = 1;
     fused_d_gran_ = 1;
+    if (f.down_sectors) {
+        // Each dot product writes one 32-row tile. Share whole tiles between workers.
+        fused_d_gran_ = 32;
+        fused_d_parts_ = (std::min)(fused_d_parts_, (int) f.n_embd / fused_d_gran_);
+    } else if (f.sparse_down) {   // column-major sparse down runs in 64- or 128-row blocks
+        gu_share = 0.78;
+        fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
+        fused_d_gran_ = (f.n_embd % 128 == 0) ? 128 : 64;
+        fused_d_parts_ = (std::max)(1, (int) f.n_embd / fused_d_gran_);
+    }
     if (any_exl3) {
         fused_gu_gran_ = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;
         fused_d_gran_ = kExl3Had;
@@ -783,6 +842,11 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_gu_parts_ = (std::min)(fused_gu_parts_, gu_blks);
         // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
         fused_d_parts_ = d_blks;
+    }
+    if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
+        const int cap = (std::max)(2, 0xffff / nb);
+        fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, cap / 2));
+        fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, cap - fused_gu_parts_));
     }
     if (any_exl3) {
         if ((int) exl3_buf_.size() < nb) {
@@ -824,16 +888,21 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_t0_ = std::chrono::steady_clock::now();
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
-    if (n_groups_ > 0) {
+    if (!f.sparse_down && n_groups_ > 0) {
         // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;
         group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
         group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
         group_tail_ = (std::max)(1, fused_tail_ / G);
+        if (f.down_sectors) {
+            // Equal spans keep the last down tasks from sharing the same input lines.
+            group_tail_ = 0;
+            group_d_parts_ = (std::min)(group_d_parts_, (int) f.n_embd / (G * fused_d_gran_));
+        }
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
         const int per = n * (group_gu_parts_ + group_d_parts_);
         tasks = G * per;
-        mode_ = 9;
+        mode_.store(9, std::memory_order_release);
         njobs_ = tasks;
         done_.store(0, std::memory_order_relaxed);
         const uint32_t ep = epoch_.load(std::memory_order_relaxed) + 1;
@@ -845,7 +914,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pend_n_ = n;
         return true;
     }
-    mode_ = 8;
+    mode_.store(8, std::memory_order_relaxed);
     njobs_ = tasks;
     pend_epoch_ = begin_batch(tasks);
     pend_tasks_ = tasks;
@@ -868,16 +937,21 @@ void ExpertPool::finish_split_multi_native() {
         ms_multi_gu += ms * pend_gu_share_;
         ms_multi_down += ms * (1.0 - pend_gu_share_);
         multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
-        mode_ = 0;
+        mode_.store(0, std::memory_order_relaxed);
         pend_tasks_ = 0;
+        if (tune_low_ > 0) tune_step(ms, (double) pend_n_ * (double) nfmt_->bytes);
     }
     if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
 }
 
-void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode) {
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     batch_gate_.acquire();   // one batch at a time, whoever drives the pool
+    const auto t0 = std::chrono::steady_clock::now();
     run_split_multi_native_locked(f, jobs, n);
+    if (decode && tune_low_ > 0 && n > 0)
+        tune_step(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                  (double) n * (double) f.bytes);
     batch_gate_.release();
 }
 
@@ -895,7 +969,7 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
         ms_multi_down += ms * (1.0 - gu_share);
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace basalt::kernels::cpu

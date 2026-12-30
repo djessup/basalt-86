@@ -13,8 +13,8 @@
 // in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
 // computes.
 //
-// THE ROW CACHE IS NOT THE TABLE. It keeps rows this process has already fetched (90 bytes each, bounded,
-// clock eviction). Within one long prompt a fraction of rows recur. Capacity 0 disables it.
+// The cache allocates eight bytes of index per slot up front and row data in blocks of up to 4096 slots on demand.
+// Each set evicts its least recently used row. Capacity rounds down to a multiple of eight. Zero disables it.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -78,7 +78,7 @@ public:
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     /// If supplied, add this ticket's successful page completions as they are observed.
-    bool collect(Ticket t, std::string& err, std::atomic<uint64_t>* completed = nullptr);
+    bool collect(Ticket t, std::string& err, bool spin = true, std::atomic<uint64_t>* completed = nullptr);
     /// Whether every row of the ticket has landed, without waiting: `collect` would return at once. True for a ticket
     /// the reader does not know and while a read has failed, so the `collect` that follows reports either.
     bool ready(Ticket t) const;

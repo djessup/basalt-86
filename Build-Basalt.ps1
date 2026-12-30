@@ -137,7 +137,7 @@ try {
     }
     Invoke-Checked $python @('-c', 'import sys; assert sys.version_info >= (3, 12), "Basalt needs Python 3.12 or newer"')
     Write-Host 'Installing or checking Python dependencies...'
-    Invoke-Checked $uv @('pip', 'install', '--python', $python, '-r', (Join-Path $repo 'requirements.txt'))
+    Invoke-Checked $uv @('sync', '--locked', '--inexact', '--python', $python)
 
     $venvScripts = Split-Path -Parent $python
     $localBin = Join-Path $env:USERPROFILE '.local\bin'

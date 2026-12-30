@@ -18,7 +18,10 @@ static_assert(XT <= 2 * RXT, "the recurrence stages at most two halves");
 // ---- pair
 // the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23, the int8-row form
 // kNativeI8Row (sb_bytes: a 256-value super-block's bytes; Q8_0 is eight 34-byte blocks, the int8-row form 256 codes)
-constexpr int R_HV = MID_HV, R_HK = 16;
+#ifndef MID_HK
+#define MID_HK 16
+#endif
+constexpr int R_HV = MID_HV, R_HK = MID_HK;
 constexpr int P_NIN = MID_N, P_NQ = 2 * R_HK * S + R_HV * S, P_NZ = R_HV * S, P_NTQ = P_NQ / 16, P_NT = P_NTQ + P_NZ / 16;
 constexpr int P_SLOTS = 4, OFF_PRED = 87040;   // the ring: up to 4 slots of the layer's larger tile below OFF_PRED
 // ---- rec
@@ -95,15 +98,6 @@ __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
             if (mkb_now() - t0_ > basalt::kernels::kWaitPollNs && mkb_give_up(t0_, 2, __LINE__)) return;
     }
 }
-__device__ __forceinline__ void hop_copy(const unsigned* ctr, unsigned target, void* dst, const void* src, unsigned bytes, uint64_t* bar) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    spin_ge(ctr, target);
-    asm volatile("fence.proxy.async.global;" ::: "memory");
-    pfence();
-    mbar_expect_tx(bar, bytes);
-    bulk_g2s(dst, src, bytes, bar);
-#endif
-}
 __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple of 16
     const char* c = (const char*) p;
 #pragma unroll 1
@@ -115,7 +109,7 @@ __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple
     }
 }
 
-enum { PB_WD = 0, PB_WU = 1, PB_A = 2, PB_SLOT = 3, PB_REC = 7, PB_OX = 8, PB_OW = 9 };   // bits of the parity register
+enum { PB_WD = 0, PB_WU = 1, PB_A = 2, PB_SLOT = 3, PB_REC = 7, PB_OW = 8 };   // bits of the parity register
 #define MW(bar, bit) do { mwait(bar, (PH >> (bit)) & 1u); PH ^= 1u << (bit); } while (0)
 enum { C_H1DN, C_H1UP, C_PAIR, C_REC, C_OUT, C_H2DN, C_H2UP, C_RT, C_END, C_REL, C_PZ, NCTR = 16 };
 struct RecS {   // rec_rank's RecSmem with q/k/v for RXT tokens at a time, the alpha/beta rows shared by the 4 ranks
@@ -138,7 +132,9 @@ constexpr bool I8ROW_FITS = OFF_REC >= 16 * one_row_stride((O_NIN / 256) * 256) 
 extern __shared__ __align__(128) char sm_dyn[];
 // weight copies: L2 evict-first policy (read once per layer; keeps the kernel's code and the activations in L2)
 __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
-#ifdef MK_NOEF
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    asm volatile("trap;");
+#elif defined(MK_NOEF)
     bulk_g2s(dst, src, bytes, bar);
 #else
     uint64_t pol;

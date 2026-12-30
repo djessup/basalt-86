@@ -17,7 +17,7 @@ sys.path.insert(0, str(HERE))
 
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_file import (ENTRY, HEADER, HEADER_BYTES, MAX_SECTIONS, SECTION_ALIGN, VERSION, ModelFile,
+from model_file import (ENTRY, HEADER, HEADER_BYTES, MAX_SECTIONS, SECTION_ALIGN, LEGACY_VERSION, ModelFile,
                         ModelWriter)
 from verify_pack import parse_index, parse_layout  # noqa: E402
 
@@ -74,7 +74,7 @@ def _hash_file(path: pathlib.Path) -> str:
 def _container(path: pathlib.Path) -> ModelFile:
     """Read and validate the version-2 section table and every section checksum."""
     try:
-        mf = ModelFile(str(path))
+        mf = ModelFile(str(path), versions=(LEGACY_VERSION,), one_file=True)
     except (OSError, ValueError, struct.error, UnicodeDecodeError, IndexError) as e:
         _error(path, f"cannot read Basalt container: {e}")
     try:
@@ -84,9 +84,9 @@ def _container(path: pathlib.Path) -> ModelFile:
         _error(path, f"cannot read container header: {e}")
     if len(head) != HEADER_BYTES:
         _error(path, "truncated container header")
-    magic, version, count, file_bytes, _ = HEADER.unpack_from(head)
-    if version != VERSION:
-        _error(path, f"container version {version}, expected {VERSION}")
+    magic, version, count, file_bytes, part, extra, _, _ = HEADER.unpack_from(head)
+    if version != LEGACY_VERSION or part != 0 or extra != 0:
+        _error(path, f"container version {version}, expected single-file {LEGACY_VERSION}")
     if count <= 0 or count > MAX_SECTIONS:
         _error(path, f"invalid section count {count}")
     if file_bytes != path.stat().st_size:
@@ -97,7 +97,7 @@ def _container(path: pathlib.Path) -> ModelFile:
     entries = {}
     spans = []
     for i in range(count):
-        name_raw, offset, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+        name_raw, offset, size, digest, pt, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
         try:
             name = name_raw.rstrip(b"\0").decode("utf-8")
         except UnicodeDecodeError:
@@ -105,7 +105,7 @@ def _container(path: pathlib.Path) -> ModelFile:
         if not name or name in entries:
             _error(path, f"empty or duplicate section name {name!r}")
         end = offset + size
-        if offset < HEADER_BYTES or offset % SECTION_ALIGN or end < offset or end > file_bytes:
+        if pt != 0 or offset < HEADER_BYTES or offset % SECTION_ALIGN or end < offset or end > file_bytes:
             _error(path, f"section {name} has invalid range {offset}+{size}")
         entries[name] = (offset, size, digest)
         spans.append((offset, end, name))

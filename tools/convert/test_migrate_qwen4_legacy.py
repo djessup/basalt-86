@@ -112,6 +112,15 @@ class MigrateQwen4LegacyTest(unittest.TestCase):
         self.assertTrue(all(after.section(name)[0] % M.SECTION_ALIGN == 0 for name in after.names()))
         self.assertTrue(all(after.verify(name) for name in after.names()))
 
+    def test_ple_arrays_are_not_layer_arrays(self):
+        values = list(range(41))
+        kv = {"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1,
+              "qwen4exp.ple.heads": values, "qwen4exp.attention.compress_ratios": values}
+        result = M.ARCH.trim_nextn_metadata(kv, 41, 1)
+        self.assertEqual(result["qwen4exp.ple.heads"], values)
+        self.assertEqual(result["qwen4exp.attention.compress_ratios"], values[:40])
+        self.assertEqual(result["qwen4exp.block_count"], 40)
+
     def test_removes_trailing_directory_entry(self):
         source, output = self.root / "indexed-draft.basalt", self.root / "out.basalt"
         fixture(source, include_index_draft=True)

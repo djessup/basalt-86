@@ -167,6 +167,9 @@ class Client(unittest.TestCase):
         self.assertIn('startswith("serve/web/")', before_token)
         self.assertIn("if: steps.ui.outputs.changed == 'true'", before_token)
         self.assertIn("if: steps.ui.outputs.changed == 'true'", after_token)
+        self.assertIn('select(.name == "ui")', before_token)
+        self.assertIn('|| -n "$labelled"', before_token)
+        self.assertIn("if not has_ui or has_shot:", after_token)
 
     def test_http_base_must_be_https(self):
         with self.assertRaises(llm.LLMError):
